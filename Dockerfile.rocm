@@ -1,0 +1,19 @@
+FROM rocm/pytorch:rocm7.2.1_ubuntu24.04_py3.12_pytorch_release_2.9.1
+
+WORKDIR /app/PlayDiffusion
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg git libsndfile1 && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml LICENSE ./
+COPY src src
+COPY demo demo
+
+# Keep AMD's matching torch, torchaudio and Triton wheels during resolution.
+RUN python -m pip list --format=freeze | grep -Ei '^(torch|torchaudio|torchvision|triton)==' > /tmp/amd-wheels.txt && \
+    python -m pip install --no-cache-dir -c /tmp/amd-wheels.txt '.[demo]' && \
+    python -c "import gradio, playdiffusion, torch, torchaudio, whisper_timestamped; from librosa.filters import mel; assert torch.version.hip, 'Expected a ROCm PyTorch build'"
+
+ENV HF_HOME=/app/.cache/huggingface
+EXPOSE 7860
+CMD ["python", "demo/gradio-demo.py"]

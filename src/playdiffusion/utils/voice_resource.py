@@ -1,7 +1,10 @@
 import os
 import json
+import io
+import subprocess
 from pathlib import Path
 
+import soundfile as sf
 import torch
 import torchaudio
 
@@ -48,8 +51,18 @@ class VoiceResource:
 
     @staticmethod
     def _load_sample(path: str, sr=None):
-        audio = torchaudio.load(path)
-        return VoiceResource._maybe_resample(audio, sr)
+        try:
+            samples, source_rate = sf.read(path, dtype="float32", always_2d=True)
+        except sf.LibsndfileError:
+            # FFmpeg also handles upload formats such as AAC inside MP4.
+            decoded = subprocess.run(
+                ["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-map", "0:a:0",
+                 "-f", "wav", "-c:a", "pcm_f32le", "pipe:1"],
+                stdout=subprocess.PIPE, check=True,
+            )
+            samples, source_rate = sf.read(io.BytesIO(decoded.stdout), dtype="float32", always_2d=True)
+        audio = torch.from_numpy(samples.T.copy())
+        return VoiceResource._maybe_resample((audio, source_rate), sr)
 
     def _get_sample_audio(self):
         if self.sample_audios:
@@ -108,7 +121,8 @@ class VoiceResource:
                 path = f"{base_path}.wav" if flat else f"{base_path[:-1]}.wav"
             else:
                 path = f"{base_path}{i}.wav"
-            torchaudio.save(path, *audio)
+            waveform, sample_rate = audio
+            sf.write(path, waveform.detach().cpu().T.numpy(), sample_rate, subtype="PCM_16")
             saved.append(path)
 
         if with_manifest:

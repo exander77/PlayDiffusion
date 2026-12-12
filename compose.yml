@@ -1,0 +1,17 @@
+services:
+  playdiffusion:
+    build:
+      context: .
+      dockerfile: Dockerfile.rocm
+    image: playdiffusion-rocm:local
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    network_mode: host
+    environment:
+      GRADIO_SERVER_NAME: "0.0.0.0"
+    stdin_open: true
+    tty: true
+    volumes:
+      - "./cache/huggingface:/app/.cache/huggingface"
+      - "./cache/whisper:${HOME}/.cache/whisper"

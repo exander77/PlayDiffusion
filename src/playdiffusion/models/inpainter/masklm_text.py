@@ -371,7 +371,7 @@ class MaskGCT(nn.Module):
 
 
 def load_maskgct_inpainter(checkpoint: str, device: str = 'cuda'):
-    ckpt = torch.load(checkpoint)
+    ckpt = torch.load(checkpoint, map_location="cpu")
     h = ckpt['config']
     state_dict = ckpt['model']
     model = MaskGCT(

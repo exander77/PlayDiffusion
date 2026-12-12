@@ -1,9 +1,31 @@
 from typing import Optional
 import torch
 import torch.nn as nn
-from torchtune.modules import FeedForward, RMSNorm
+import torch.nn.functional as F
 from playdiffusion.models.inpainter.position_embeddings import RotaryPositionalEmbeddings
 from playdiffusion.models.inpainter.llm import TransformerDecoderLayer, NARSelfAttention, prepare_mask
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float):
+        super().__init__()
+        self.scale = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.rms_norm(x.float(), self.scale.shape, self.scale, self.eps).to(x.dtype)
+
+
+class FeedForward(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int):
+        super().__init__()
+        # The pretrained inpainter uses torchtune's parameter names.
+        self.w1 = nn.Linear(dim, hidden_dim, bias=False)
+        self.w2 = nn.Linear(hidden_dim, dim, bias=False)
+        self.w3 = nn.Linear(dim, hidden_dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+
 
 class DiffLlama(nn.Module):
     def __init__(
@@ -57,11 +79,7 @@ class DiffLlama(nn.Module):
             max_seq_len=self.max_seq_len,
             attn_dropout=self.attn_dropout,
         )
-        mlp = FeedForward(
-            gate_proj=nn.Linear(self.dim, self.hidden_dim, bias=False),
-            down_proj=nn.Linear(self.hidden_dim, self.dim, bias=False),
-            up_proj=nn.Linear(self.dim, self.hidden_dim, bias=False),
-        )
+        mlp = FeedForward(self.dim, self.hidden_dim)
         return TransformerDecoderLayer(
             attn=self_attn,
             mlp=mlp,

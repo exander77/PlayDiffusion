@@ -15,6 +15,17 @@ Requires OPENAI_API_KEY env var for ASR and word timings--you can also use some 
 
 ## Docker / Podman
 
+For an AMD Strix Halo GPU, run the following command from the workspace
+directory containing `compose.yml`. Compose builds `Dockerfile.rocm` from
+the local PlayDiffusion checkout and passes through `/dev/kfd` and `/dev/dri`.
+
+```bash
+docker compose up -d --build
+docker compose logs -f playdiffusion
+```
+
+The following standalone commands use the NVIDIA image.
+
 ```
 podman build -t playdiffusion-py:latest .
 ```
