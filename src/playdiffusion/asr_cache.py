@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from playdiffusion.local_asr import has_repetition_loop
+from playdiffusion.qwen_asr_backend import QWEN_ALIGNER, QWEN_BACKEND, QWEN_MODEL
 
 _LOG = logging.getLogger(__name__)
 _VERSION = 1  # Bump when transcription options or the result schema change.
@@ -27,12 +28,14 @@ def _cache_entry(audio_path, backend_choice, local_model):
         "model": "whisper-1" if remote else local_model,
         "language": "auto" if remote else "en",
     }
+    if backend_choice == QWEN_BACKEND:
+        request.update(model=QWEN_MODEL, aligner=QWEN_ALIGNER, language="English")
     key = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
     root = Path(os.environ.get("PLAYDIFFUSION_ASR_CACHE_DIR", "~/.cache/playdiffusion/asr")).expanduser()
     return root / f"{key}.json", request
 
 
-def _cacheable_transcript(backend_choice, text, words):
+def is_cacheable_transcript(backend_choice, text, words):
     if not isinstance(text, str) or not isinstance(words, list):
         return False
     for entry in words:
@@ -43,7 +46,13 @@ def _cacheable_transcript(backend_choice, text, words):
             return False
         if not 0 <= times[0] <= times[1]:
             return False
-    return backend_choice != "Local Whisper" or not has_repetition_loop(text, words)
+    if backend_choice == QWEN_BACKEND:
+        from playdiffusion.local_inpaint import _aligned_times
+
+        # A Qwen cache hit must be usable by the timestamped local inpainter.
+        if not words or not _aligned_times(text.split(), words, words[-1]["end"]):
+            return False
+    return backend_choice not in ("Local Whisper", QWEN_BACKEND) or not has_repetition_loop(text, words)
 
 
 def lookup_asr(audio_path, backend_choice, local_model):
@@ -54,7 +63,7 @@ def lookup_asr(audio_path, backend_choice, local_model):
             record = json.load(file)
         if isinstance(record, dict) and record.get("request") == request:
             text, words = record.get("text"), record.get("word_times")
-            if _cacheable_transcript(backend_choice, text, words):
+            if is_cacheable_transcript(backend_choice, text, words):
                 return text, words
     except FileNotFoundError:
         pass
@@ -67,7 +76,7 @@ def store_asr(audio_path, backend_choice, local_model, text, word_times):
     """Atomically store a completed transcription; cache errors leave ASR usable."""
     temp_path = None
     try:
-        if not _cacheable_transcript(backend_choice, text, word_times):
+        if not is_cacheable_transcript(backend_choice, text, word_times):
             return False
         path, request = _cache_entry(audio_path, backend_choice, local_model)
         path.parent.mkdir(parents=True, exist_ok=True)

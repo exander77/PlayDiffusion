@@ -21,7 +21,7 @@ print(*config["build-system"]["requires"], *project["dependencies"],
 PY
 python -m pip list --format=freeze | grep -Ei '^(torch|torchaudio|torchvision|triton)==' > /tmp/amd-wheels.txt
 python -m pip install -c /tmp/amd-wheels.txt -r /tmp/playdiffusion-requirements.txt
-python -c "import gradio, torch, torchaudio, whisper_timestamped; from librosa.filters import mel; assert torch.version.hip, 'Expected a ROCm PyTorch build'"
+python -c "import gradio, torch, torchaudio, whisper_timestamped; from f5_tts.api import F5TTS; from librosa.filters import mel; assert torch.version.hip, 'Expected a ROCm PyTorch build'"
 SH
 
 COPY LICENSE ./

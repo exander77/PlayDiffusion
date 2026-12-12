@@ -53,15 +53,16 @@ def save_edit_capture(directory, index, *, excerpt, rate, vocoder_rate, source_s
         final = np.concatenate((original_pcm[:left], mixed_patch, original_pcm[right:]))
         raw_normalized = np.asarray(raw_render, dtype=np.float32) / 32768
         output_start = source_start + output_shift
+        generation_fields = {"inpaint_backend", "num_steps", "preserve_neighbor_words"}
+        if excerpt.inpaint_backend == "playdiffusion":
+            generation_fields.update(("guidance", "init_temp", "init_diversity", "topk", "rescale",
+                                      "audio_token_syllable_ratio"))
         report = {
             "sample_rate_hz": rate,
             "native_vocoder_sample_rate_hz": vocoder_rate,
             "input_text": excerpt.input_text,
             "output_text": excerpt.output_text,
-            "generation_settings": excerpt.model_dump(include={
-                "num_steps", "guidance", "init_temp", "init_diversity", "topk", "rescale",
-                "audio_token_syllable_ratio", "preserve_neighbor_words",
-            }),
+            "generation_settings": excerpt.model_dump(include=generation_fields),
             "input_word_times_in_excerpt_seconds": excerpt.input_word_times,
             "input_excerpt_in_recording": _interval(source_start, source_start + len(original), rate),
             "output_excerpt_in_recording": _interval(output_start, output_start + len(final), rate),
@@ -70,6 +71,9 @@ def save_edit_capture(directory, index, *, excerpt, rate, vocoder_rate, source_s
             "splices": [],
             "files": {},
         }
+        if excerpt.regenerate_word_range is not None:
+            first, stop = excerpt.regenerate_word_range
+            report["requested_words_in_recording"] = {"start_index": first, "end_index_exclusive": stop}
         # A render can contain several edits with original audio between them.
         # Sample positions below are relative to the three saved WAV files.
         shift = 0

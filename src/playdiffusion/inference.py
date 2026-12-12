@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from math import ceil, floor
 from typing import Dict, List, Optional
 
-from playdiffusion.edit_spans import EditSpan
+from playdiffusion.edit_spans import EditSpan, SelectedWordEdit, has_speech_gap, word_edits
 from playdiffusion.models.model_manager import PlayDiffusionModelManager
 from playdiffusion.pydantic_models.models import InpaintInput, TTSInput, RVCInput
 from playdiffusion.utils.audio_utils import Timer, get_vocoder_embedding, load_audio
@@ -36,7 +36,12 @@ def _single_word_frames(chunk, output_words, word_times, frame_rate, token_count
     if (target == word["word"] or not any(c.isalnum() for c in word["word"])
             or not any(c.isalnum() for c in target)):
         return None
-    start, end = word.get("start"), word.get("end")
+    return _timed_range_frames(chunk, word_times, frame_rate, token_count)
+
+
+def _timed_range_frames(chunk, word_times, frame_rate, token_count):
+    start = word_times[chunk.ref_start_idx].get("start")
+    end = word_times[chunk.ref_end_idx - 1].get("end")
     if start is None or end is None:
         return None
     # Subtracting the crop origin can turn an exact token boundary into
@@ -210,10 +215,10 @@ class PlayDiffusion():
         return audio_token_syllable_ratio
 
     def calculate_diff_words(self, text_align, word_times: List[Dict], input_audio_tokens, *,
-                             preserve_neighbor_words=False, audio_token_syllable_ratio=None):
+                             preserve_neighbor_words=False, audio_token_syllable_ratio=None, planned_edits=None):
         merged_chunks = []  # type: ignore
         last_chunk_end = None
-        for chunk in text_align.alignments[0]:
+        for chunk in (planned_edits if planned_edits is not None else text_align.alignments[0]):
             print(chunk)
             if chunk.type != "equal":
                 ref_start = chunk.ref_start_idx
@@ -223,16 +228,27 @@ class PlayDiffusion():
                 ref_diff_start = chunk.ref_start_idx
                 ref_diff_end = chunk.ref_end_idx
                 word_frames = None
-                if preserve_neighbor_words:
+                # Deletions need the ordinary neighboring-word buffer to give
+                # the model a spoken target. Replacements can use exact ASR times.
+                selected_replacement = isinstance(chunk, SelectedWordEdit) and chunk.type == "substitute"
+                if selected_replacement:
+                    frames = _timed_range_frames(chunk, word_times, self.frame_rate, input_audio_tokens.shape[-1])
+                    if frames is None:
+                        raise ValueError("The selected word range contains less than one usable PlayDiffusion "
+                                         "audio frame. Select a longer phrase or verify the word timestamps.")
+                    if preserve_neighbor_words:
+                        word_frames = frames
+                elif preserve_neighbor_words:
                     word_frames = _single_word_frames(chunk, text_align.hypotheses[0], word_times,
                                                       self.frame_rate, input_audio_tokens.shape[-1])
-                    # The long-replacement splitter uses the legacy word
-                    # buffer when splitting its prompt into smaller parts.
-                    if word_frames and audio_token_syllable_ratio is not None:
-                        import syllables
-                        n_syllables = syllables.estimate(text_align.hypotheses[0][hyp_start])
-                        if int(n_syllables * audio_token_syllable_ratio) > self.max_audio_frames:
-                            word_frames = None
+                # The long-replacement splitter uses the legacy word buffer.
+                if word_frames and audio_token_syllable_ratio is not None:
+                    import syllables
+                    n_syllables = syllables.estimate(" ".join(text_align.hypotheses[0][hyp_start:hyp_end]))
+                    if int(n_syllables * audio_token_syllable_ratio) > self.max_audio_frames:
+                        if selected_replacement:
+                            raise ValueError("Select a shorter phrase to regenerate with neighboring words preserved.")
+                        word_frames = None
                 dynamic_buffer = 0 if word_frames else self.dynamic_word_buffer
                 static_buffer = self.static_word_buffer + (self.dynamic_word_buffer - dynamic_buffer)
 
@@ -296,6 +312,19 @@ class PlayDiffusion():
                 hyp_buf_start = max(0, hyp_start - static_buffer)
                 ref_buf_end = min(len(word_times), ref_end + static_buffer)
                 hyp_buf_end = min(len(text_align.hypotheses[0]), hyp_end + static_buffer)
+                if planned_edits is not None:
+                    # Several minutes of silence inside the static conditioning
+                    # window would add thousands of unnecessary codec tokens.
+                    for boundary in range(ref_start, ref_buf_start, -1):
+                        if has_speech_gap(word_times, boundary, self.break_spacing_time):
+                            hyp_buf_start += boundary - ref_buf_start
+                            ref_buf_start = boundary
+                            break
+                    for boundary in range(ref_end, ref_buf_end):
+                        if has_speech_gap(word_times, boundary, self.break_spacing_time):
+                            hyp_buf_end -= ref_buf_end - boundary
+                            ref_buf_end = boundary
+                            break
 
                 # if start/end buf word is missing a time,
                 # step back/forward til we find one
@@ -322,7 +351,9 @@ class PlayDiffusion():
                     if start_time is not None:
                         first_frame = word_frames[0] if word_frames else int(start_time * self.frame_rate)
                         shared_token = first_frame < merged_chunks[-1].word_frames[1]
-                if last_chunk_end is not None and (ref_start <= last_chunk_end or shared_token):
+                pause_between = (planned_edits is not None and last_chunk_end == ref_start
+                                 and has_speech_gap(word_times, ref_start, self.break_spacing_time))
+                if last_chunk_end is not None and not pause_between and (ref_start <= last_chunk_end or shared_token):
                     previous_frames = merged_chunks[-1].word_frames
                     merged_chunks[-1].ref_end = ref_end
                     merged_chunks[-1].ref_buf_end = ref_buf_end
@@ -731,14 +762,20 @@ class PlayDiffusion():
         return audio, spans
 
     def _render_inpaint(self, input, **options):
+        if input.inpaint_backend == "f5-tts":
+            from playdiffusion.local_inpaint import inpaint_local
+
+            return inpaint_local(None, input, device=self.device, **options)
         if input.local_edit:
             from playdiffusion.local_inpaint import inpaint_local
 
             return inpaint_local(self, input, **options)
+        if input.regenerate_word_range is not None:
+            return self._inpaint_full(input, preserve_neighbor_words=input.preserve_neighbor_words, **options)
         return self._inpaint_full(input, **options)
 
     def _inpaint_full(self, input: InpaintInput, edit_spans: Optional[List[EditSpan]] = None, *,
-                      preserve_neighbor_words=False):
+                      preserve_neighbor_words=False, planned_edits=None):
         import jiwer
         import torch
         import torchaudio.functional as F
@@ -751,12 +788,30 @@ class PlayDiffusion():
         # normalize the input text
         input_text = unidecode(input.input_text)
         output_text = unidecode(input.output_text)
+        if input.regenerate_word_range is not None:
+            input_text, output_text = " ".join(input_text.split()), " ".join(output_text.split())
+            if not input_text:
+                raise ValueError("Select an ASR word from a nonempty transcript.")
         print(f"Inpainter input text: {input_text}")
         print(f"Inpainter output text: {output_text}")
         self.timer("Normalize text")
 
         # determine differences between input and output text
         text_align = jiwer.process_words(input_text, output_text)
+        if input.regenerate_word_range is not None or planned_edits is not None:
+            import soundfile as sf
+            from playdiffusion.local_inpaint import _aligned_times
+            from playdiffusion.utils.get_resource import get_resource
+
+            ref = text_align.references[0]
+            # Explicit selections must refer to the same words on the real audio
+            # timeline. The normal fallback can infer missing times for text edits.
+            word_times = _aligned_times(ref, input.input_word_times, sf.info(get_resource(input.audio)).duration)
+            if not word_times:
+                raise ValueError("An explicit word range needs ordered ASR words and timestamps matching "
+                                 "the input transcript. Run transcription for this recording again.")
+            if planned_edits is None:
+                planned_edits = word_edits(input, text_align, word_times)
         self.timer("Align text")
 
         # use the input audio itself for the vocoder embedding
@@ -779,7 +834,8 @@ class PlayDiffusion():
         self.timer("Speech tokenizer")
 
         # calculate alignment to determine word times
-        word_times = self.handle_word_times(input.input_word_times, input_text)
+        if planned_edits is None:
+            word_times = self.handle_word_times(input.input_word_times, input_text)
         self.timer("Handle word times")
 
         # determine audio-token-to-syllable ratio (excluding long silences)
@@ -792,7 +848,8 @@ class PlayDiffusion():
         # merge adjacent diff chunks and calculate static buffer to pass to inpainter
         merged_chunks = self.calculate_diff_words(text_align, word_times, input_audio_tokens,
                                                   preserve_neighbor_words=preserve_neighbor_words,
-                                                  audio_token_syllable_ratio=audio_token_syllable_ratio)
+                                                  audio_token_syllable_ratio=audio_token_syllable_ratio,
+                                                  planned_edits=planned_edits)
         self.timer("Prepare word times and diff chunks")
 
         # iterate over the diffs, calculating inputs for the inpainter

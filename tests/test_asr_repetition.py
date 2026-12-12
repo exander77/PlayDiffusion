@@ -6,8 +6,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
 from playdiffusion.asr_cache import lookup_asr, store_asr
-from playdiffusion.local_asr import has_repetition_loop, transcribe_local
+from playdiffusion.local_asr import _recovery_speech_intervals, has_repetition_loop, transcribe_local
 
 
 def whisper_result(timed_words):
@@ -26,9 +27,47 @@ def expected_transcript(result):
     ]
 
 
+def large_sentence_loop():
+    words = ["Listen."] + "You, however, have to leave.".split() * 154
+    return whisper_result([(word, i * .3, (i + 1) * .3) for i, word in enumerate(words)])
+
+
+class RecoverySpeechIntervalsTests(unittest.TestCase):
+    def setUp(self):
+        self.rate = 16000
+        self.audio = np.zeros(12 * self.rate, dtype=np.float32)
+        self.detector = Mock()
+        self.enterContext(patch.dict("sys.modules", silero_vad=self.detector))
+
+    def intervals(self, *spans):
+        self.detector.get_speech_timestamps.return_value = [
+            {"start": round(start * self.rate), "end": round(end * self.rate)} for start, end in spans
+        ]
+        return _recovery_speech_intervals(self.audio)
+
+    def test_long_interior_gap_keeps_both_sides_in_original_seconds(self):
+        self.assertEqual(self.intervals((.5, 2.5), (10, 11.5)), [(0, 2.5), (10, 12)])
+        self.assertEqual(self.detector.get_speech_timestamps.call_args.kwargs["sampling_rate"], self.rate)
+
+    def test_only_long_outer_gaps_are_removed(self):
+        self.assertEqual(self.intervals((4, 7)), [(4, 7)])
+        self.assertEqual(self.intervals((4, 11.5)), [(4, 12)])
+        self.assertEqual(self.intervals((.5, 7)), [(0, 7)])
+
+    def test_no_speech_continuous_speech_or_short_clip_keep_whole_recording(self):
+        self.assertIsNone(self.intervals())
+        self.assertIsNone(self.intervals((.5, 11.5)))
+        self.detector.reset_mock()
+        self.assertIsNone(_recovery_speech_intervals(self.audio[:3 * self.rate]))
+        self.detector.load_silero_vad.assert_not_called()
+
+
 class LocalAsrRepetitionTests(unittest.TestCase):
     def setUp(self):
         self.client = Mock()
+        self.speech_intervals = self.enterContext(patch(
+            "playdiffusion.local_asr._recovery_speech_intervals", return_value=None,
+        ))
         self.loop = whisper_result([
             ("Ready?", 1.0, 1.4),
             *(("What?", 73 + i, 73.5 + i) for i in range(149)),
@@ -41,6 +80,8 @@ class LocalAsrRepetitionTests(unittest.TestCase):
         self.client.transcribe.return_value = result
         self.assertEqual(transcribe_local(self.client, "dialogue.wav", "tiny"), expected_transcript(result))
         self.assertEqual(self.client.transcribe.call_count, 1)
+        self.speech_intervals.assert_not_called()
+        self.assertFalse(self.client.transcribe.call_args.kwargs.get("vad"))
 
     def test_long_repetitions_detected_in_text_or_word_times_across_segments(self):
         for phrase in (["What?"], ["all", "right"], ["here", "we", "go"]):
@@ -51,6 +92,30 @@ class LocalAsrRepetitionTests(unittest.TestCase):
                 self.assertTrue(has_repetition_loop("Start. " + text + " End.", []))
                 self.assertTrue(has_repetition_loop("Start and end.", times))
         self.assertFalse(has_repetition_loop("What? " * 15 + "Listen. " + "What? " * 15, []))
+
+    def test_sentence_loops_in_either_representation_preserve_normal_refrains(self):
+        phrase = "You'll have to stay here overnight until the roads are clear. "
+        for copies in (2, 3):
+            self.assertFalse(has_repetition_loop(phrase * copies, []))
+        self.assertFalse(has_repetition_loop(phrase * 3 + "Another person spoke. " + phrase * 3, []))
+        self.assertTrue(has_repetition_loop(phrase * 5, []))
+
+        text, words = expected_transcript(large_sentence_loop())
+        self.assertTrue(has_repetition_loop(text, []))
+        self.assertTrue(has_repetition_loop("Listen.", words))
+
+    def test_large_model_retries_repeated_sentence_and_recovers_later_words(self):
+        self.speech_intervals.return_value = [(0.0, 2.5), (10.0, 12.0)]
+        recovered = whisper_result([("Listen.", 0, .3), ("Potter?", 10.1, 10.8)])
+        self.client.transcribe.side_effect = [large_sentence_loop(), recovered]
+        self.assertEqual(transcribe_local(self.client, "dialogue.wav", "large"), expected_transcript(recovered))
+        self.client.load_model.assert_called_once_with("large")
+        self.assertEqual(self.client.transcribe.call_count, 2)
+        self.speech_intervals.assert_called_once()
+        first, retry = self.client.transcribe.call_args_list
+        self.assertFalse(first.kwargs.get("vad"))
+        self.assertEqual(retry.kwargs["vad"], [(0.0, 2.5), (10.0, 12.0)])
+        self.assertFalse(retry.kwargs["condition_on_previous_text"])
 
     def test_retry_uses_the_same_recording_and_keeps_recovered_tail_timestamps(self):
         recovered = whisper_result([
@@ -64,6 +129,8 @@ class LocalAsrRepetitionTests(unittest.TestCase):
         first, retry = self.client.transcribe.call_args_list
         self.assertEqual(first.args, (self.client.load_model.return_value, self.client.load_audio.return_value))
         self.assertEqual(first.args, retry.args)
+        self.speech_intervals.assert_called_once()
+        self.assertFalse(retry.kwargs.get("vad"))
         self.assertTrue(first.kwargs.get("condition_on_previous_text", True))
         self.assertIs(retry.kwargs["condition_on_previous_text"], False)
         schedule = retry.kwargs["temperature"]
@@ -78,6 +145,17 @@ class LocalAsrRepetitionTests(unittest.TestCase):
                 client.transcribe.side_effect = [self.loop, retry]
                 self.assertEqual(transcribe_local(client, "dialogue.wav", "turbo"), expected_transcript(self.loop))
                 self.assertEqual(client.transcribe.call_count, 2)
+
+    def test_detector_failure_still_retries_entire_recording(self):
+        recovered = whisper_result([("Potter?", 10.1, 10.8)])
+        self.speech_intervals.side_effect = RuntimeError("detector unavailable")
+        self.client.transcribe.side_effect = [self.loop, recovered]
+        with self.assertLogs("playdiffusion.local_asr", level="WARNING"):
+            self.assertEqual(transcribe_local(self.client, "dialogue.wav", "large"), expected_transcript(recovered))
+        first, retry = self.client.transcribe.call_args_list
+        self.assertEqual(first.args, retry.args)
+        self.assertFalse(retry.kwargs.get("vad"))
+        self.assertFalse(retry.kwargs["condition_on_previous_text"])
 
     def test_decode_errors_only_preserve_an_existing_result(self):
         self.client.transcribe.side_effect = RuntimeError("decoder failed on first pass")
@@ -117,3 +195,10 @@ class LocalAsrRepetitionTests(unittest.TestCase):
         self.assertEqual(lookup_asr(audio, "Local Whisper", "turbo"), clean)
         self.assertTrue(store_asr(audio, "OpenAI Whisper API", "turbo", *loop))
         self.assertEqual(lookup_asr(audio, "OpenAI Whisper API", "large"), loop)
+
+        sentence_loop = expected_transcript(large_sentence_loop())
+        write_old_entry("large", sentence_loop)
+        self.assertIsNone(lookup_asr(audio, "Local Whisper", "large"))
+        self.assertTrue(store_asr(audio, "Local Whisper", "large", *clean))
+        self.assertFalse(store_asr(audio, "Local Whisper", "large", *sentence_loop))
+        self.assertEqual(lookup_asr(audio, "Local Whisper", "large"), clean)

@@ -6,7 +6,7 @@ https://github.com/user-attachments/assets/5b15f9d5-cb53-450f-84f6-5f7dda3e44e5
 
 ## Installation
 
-Requires OPENAI_API_KEY env var for ASR and word timings--you can also use some other source for these.
+Local Whisper and Qwen can supply the transcript and word timings for editing. The OpenAI Whisper API option takes an API key in the demo.
 
 1. Set up virtualenv: `python3.11 -m venv .venv` or `uv venv`
 2. Activate virutalenv: `source .venv/bin/activate`
@@ -15,21 +15,41 @@ Requires OPENAI_API_KEY env var for ASR and word timings--you can also use some 
 
 ## Editing a word in a long recording
 
-The demo remembers your active tab, ASR backend and model, checkboxes, and advanced settings when you return to the same address in the same browser. Inpaint and Text to Speech keep separate sampling settings.
+The demo remembers your active tab, inpainting model, ASR backend and model, checkboxes, and advanced settings when you return to the same address in the same browser. Inpaint and Text to Speech keep separate sampling settings.
 
 Successful transcriptions and their word timestamps are cached in `./cache/asr` beside the Compose file. Upload the same file and select the same backend and model to reuse its transcript, even if the filename changed. You can also run ASR again to refresh it. For installations without Compose, set `PLAYDIFFUSION_ASR_CACHE_DIR` to choose the cache directory.
 
-If local Whisper gets stuck repeating a word or short phrase, the app tries the recording once more with independent decoding windows and temperature fallback. If the retry cannot recover a usable transcript, the app shows the first result with a warning and skips caching it. Existing local cache entries with such a loop are also skipped. To recover a previous good transcription, select the model that produced it and click **Use cached transcript**.
+To try a different recognizer for English dialogue, select **Qwen3-ASR-1.7B** under **ASR Backend** and click **Run ASR**. The first run downloads about 6.5 GB of weights for the recognizer and Qwen3-ForcedAligner-0.6B into the mounted Hugging Face cache. Both models run locally. The aligner adds word timestamps for editing, and long gaps detected between speech regions retain their positions on the original timeline. Qwen has a separate transcript cache and the app loads its models only for transcription.
 
-Run transcription to get word timestamps, change the text, and leave **Edit only near changed words** checked. With **Preserve neighboring words** enabled (the default), a timed single-word substitution regenerates the changed word and uses the surrounding recorded words as model context. Uncheck it to let the model regenerate adjacent words too. Insertions, deletions and multiword changes use the wider context for generation. The splice uses up to 60 ms of crossfade on each side. When the original and synthesized waveforms of an audible neighbor align poorly at a word-only edit, the mixer shortens that side's fade to at most 20 ms to avoid a dip or two overlapping voices. It copies the original stereo audio outside the fades. Local edits return 16-bit PCM at the source sample rate. Transcription still covers the full input.
+If local Whisper gets stuck repeating a word, phrase, or whole sentence, the app retries with independent decoding windows and temperature fallback. On the retry, a local voice detector identifies long gaps in dialogue so Whisper can skip them and resume at the next line. Word timestamps still refer to the original recording. If the detector finds no usable speech intervals, the retry uses the full audio. If the retry also produces a loop, the app shows the first result with a warning and skips caching it. Existing local cache entries with such a loop are also skipped. Click **Run ASR** to transcribe the recording again, or select a model with a healthy cached transcript and click **Use cached transcript**.
+
+With the default **PlayDiffusion** inpainter, run transcription to get word timestamps, change the text, and leave **Edit only near changed words** checked. With **Preserve neighboring words** enabled (the default), a timed single-word substitution regenerates the changed word and uses the surrounding recorded words as model context. Uncheck it to let the model regenerate adjacent words too. Insertions, deletions and multiword changes use the wider context for generation. The splice uses up to 60 ms of crossfade on each side. When the original and synthesized waveforms of an audible neighbor align poorly at a word-only edit, the mixer shortens that side's fade to at most 20 ms to avoid a dip or two overlapping voices. It copies the original stereo audio outside the fades. Local edits return 16-bit PCM at the source sample rate. Transcription still covers the full input.
+
+To give a correctly spelled word another take, select its timestamp under **First word to regenerate**. Leave **Last word to regenerate** empty for a single word, or choose the end of a phrase. You can also change other words in **Desired output text**. For example, select “hippogriffs,” change “forest” to “castle,” then click **Run Inpainter** once to apply both edits. The selectors refer to the original recording even if an earlier replacement changes the number of words. Leave them empty to render only the text changes. Both PlayDiffusion and F5-TTS support this workflow.
+
+Uncheck **Preserve neighboring words** if you also want to regenerate the transition into the next word. In Python, pass the desired transcript as `output_text` and set `regenerate_word_range=(i, i + 1)` on `InpaintInput` to regenerate the word at zero-based index `i` in the original transcript.
 
 Local edits use unchanged words in the excerpt to match speech level and tone. For a substitution with identifiable boundaries, the mixer also compares the active speech in the original and generated words. It can raise or lower the replacement by up to 3 dB beyond the initial level match to account for differences in syllable emphasis. This adjustment fades in and out inside the word. Very short or noise-dominated words rely on the initial match. Suitable nearby pauses provide a reference for steady background noise.
 
 After rendering, both players seek to five seconds before the first splice, or to the beginning for an earlier edit. The waveforms highlight each splice, including its crossfades, on their own timelines. Select a region under **Listen to an edited region** to compare the original and edited excerpts.
 
+After a render, **Download edited regions (WAV)** lists one file per changed region. Click the download arrow beside a filename to save that part of the finished recording with up to three seconds of audio on either side. The filename includes the region number and its start and end times in the edited recording.
+
 To investigate an audible edit, enable **Save edit diagnostics** before running the local inpainter. Compose writes to `./diagnostics/` beside the Compose file, with one folder per rendered excerpt in each run. Compare `original.wav`, `raw-render.wav` and `final.wav`. In `levels.json`, the `splices` list gives each splice's positions within those files and the model's regeneration boundaries. The report also includes the excerpt transcript, word timestamps, recording positions and level measurements. Diagnostic capture is off by default.
 
-Uncheck **Edit only near changed words** to resynthesize the full recording with the original algorithm. In Python, set `local_edit=False` on `InpaintInput` for full-recording processing, or set `preserve_neighbor_words=False` for wider local substitutions. The local mode also falls back to full-recording processing when it cannot identify reliable edit boundaries from the word timestamps.
+Uncheck **Edit only near changed words** to resynthesize the full recording with PlayDiffusion. The timestamped selectors also work in this mode. In Python, set `local_edit=False` on `InpaintInput` for full-recording processing. For ordinary text changes, PlayDiffusion can fall back to full-recording processing if local boundaries are unavailable. An explicit word selection requires timestamps that match the transcript.
+
+### Using F5-TTS for a pronunciation repair
+
+Select **F5-TTS** under **Inpainting model** in the Inpaint tab. You can reuse the same ASR transcript and word times with either inpainter.
+
+- If the text needs correcting, change the word or phrase in **Desired output text** and click **Run Inpainter**.
+- To give another word a new take in the same run, use the timestamped word selectors.
+- If the end of the old pronunciation bleeds through, uncheck **Preserve neighboring words** to regenerate the transition into the next word. You can compare the splices under **Listen to an edited region**.
+
+F5 fits a replacement into the original time span and uses surrounding speech as a voice reference. The editor runs locally, uses the same level matching and stereo splice as PlayDiffusion, and preserves the recording duration. Use PlayDiffusion for standalone insertions, deletions or full-recording generation.
+
+The first F5 edit downloads about 1.4 GB into the mounted Hugging Face cache. The supplied F5TTS_v1_Base checkpoint targets English and Mandarin Chinese and is licensed under CC BY-NC 4.0. [F5-TTS model card](https://huggingface.co/SWivid/F5-TTS) · [Checkpoint language details](https://github.com/SWivid/F5-TTS/blob/main/src/f5_tts/infer/SHARED.md)
 
 ## Docker / Podman
 

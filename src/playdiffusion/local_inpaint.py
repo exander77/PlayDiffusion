@@ -15,7 +15,7 @@ from unidecode import unidecode
 
 from playdiffusion.audio_diagnostics import new_capture_directory, save_edit_capture
 from playdiffusion.context_tone import match_context_tone
-from playdiffusion.edit_spans import EditSpan
+from playdiffusion.edit_spans import EditSpan, SelectedWordEdit, word_edits
 from playdiffusion.utils.get_resource import get_resource
 
 
@@ -26,8 +26,7 @@ class EditWindow:
     ref_end: int
     hyp_start: int
     hyp_end: int
-    # One entry per transcript edit, in order. Only substitutions have a reference voice.
-    replacements: list[tuple[float, float] | None]
+    edits: list[jiwer.AlignmentChunk]
 
 
 class SpliceBounds(NamedTuple):
@@ -52,7 +51,7 @@ def _aligned_times(words, entries, duration):
         if not key or not isinstance(entry.get("word"), str) or key != _word_key(entry["word"]):
             return None
         start, end = entry.get("start"), entry.get("end")
-        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
+        if any(isinstance(t, bool) or not isinstance(t, (int, float)) for t in (start, end)):
             return None
         if not (isfinite(start) and isfinite(end) and previous_end <= start < end <= duration + 0.02):
             return None
@@ -64,14 +63,13 @@ def _aligned_times(words, entries, duration):
     return times
 
 
-def _windows(edits, times, engine):
+def _windows(edits, times, context, *, limit_merged_context=False):
     windows = []
-    for edit in edits:
+    for index, edit in enumerate(edits):
         left, right = edit.ref_start_idx, edit.ref_end_idx
         # For an insertion, anchor at the following word, or at the last word's end.
         start = times[left]["start"] if left < len(times) else times[-1]["end"]
         end = times[right - 1]["end"] if right > left else start
-        context = engine.static_word_buffer + engine.dynamic_word_buffer
         while left > max(0, edit.ref_start_idx - context) and start - times[left - 1]["start"] <= 5:
             left -= 1
         while right < min(len(times), edit.ref_end_idx + context) and times[right]["end"] - end <= 5:
@@ -80,20 +78,25 @@ def _windows(edits, times, engine):
         if left == right:
             return None
 
+        if (limit_merged_context and windows and left < windows[-1].ref_end and
+                times[right - 1]["end"] - times[windows[-1].ref_start]["start"] > 15):
+            # A chain of small edits mustn't grow into a recording-length render.
+            # Divide the unmodified words between successive local crops.
+            previous = edits[index - 1]
+            split = (previous.ref_end_idx + edit.ref_start_idx) // 2
+            windows[-1].ref_end = split
+            windows[-1].hyp_end = previous.hyp_end_idx + split - previous.ref_end_idx
+            left = split
         hyp_left = edit.hyp_start_idx - (edit.ref_start_idx - left)
         hyp_right = edit.hyp_end_idx + (right - edit.ref_end_idx)
-        replacement = (start, end) if edit.type == "substitute" else None
         if windows and left < windows[-1].ref_end:
             # All edits between these boundaries must appear in this one render.
             prior = windows[-1]
-            if right >= prior.ref_end:
-                prior.ref_end = right
-                prior.hyp_end = hyp_right
-            else:
-                prior.hyp_end += (edit.hyp_end_idx - edit.hyp_start_idx) - (edit.ref_end_idx - edit.ref_start_idx)
-            prior.replacements.append(replacement)
+            prior.ref_end = max(prior.ref_end, right)
+            prior.hyp_end = edit.hyp_end_idx + prior.ref_end - edit.ref_end_idx
+            prior.edits.append(edit)
         else:
-            windows.append(EditWindow(left, right, hyp_left, hyp_right, [replacement]))
+            windows.append(EditWindow(left, right, hyp_left, hyp_right, [edit]))
     return windows
 
 
@@ -341,7 +344,7 @@ def _blend_join(recorded, generated, rate, protect_speech):
 
 
 def _mix_spans(source, rendered, words, spans, rate, token_rate, replacements, preceding_pcm, following_pcm,
-               *, preserve_neighbor_words=False):
+               *, preserve_neighbor_words=False, fixed_timing=False):
     """Splice each regenerated token interval with up to 60 ms of unchanged audio at either seam."""
     bounds = [
         (min(len(source), round(s.input_start * rate)), min(len(source), round(s.input_end * rate)),
@@ -382,7 +385,7 @@ def _mix_spans(source, rendered, words, spans, rate, token_rate, replacements, p
         # XLS-R can omit up to one 25 ms analysis window from the source
         # tail. When generation ends at the final token, that tail belongs
         # to a final replacement/deletion, or precedes a pure end insertion.
-        if (i == len(bounds) - 1 and len(rendered) - out_right <= 1
+        if (not fixed_timing and i == len(bounds) - 1 and len(rendered) - out_right <= 1
                 and len(source) - right <= round(1.25 * rate / token_rate) + 1):
             fade_right = 0
             render_right = out_right
@@ -391,10 +394,10 @@ def _mix_spans(source, rendered, words, spans, rate, token_rate, replacements, p
                 splice_left = splice_right
                 render_left = out_left
                 fade_left = 0
-        if fade_left:
+        if fade_left and not fixed_timing:
             render_left += _seam_offset(source[splice_left:left], rendered, render_left,
                                         min(round(rate * 0.04), fade_left // 2))
-        if fade_right:
+        if fade_right and not fixed_timing:
             render_right += _seam_offset(source[right:splice_right], rendered, out_right,
                                          min(round(rate * 0.04), fade_right // 2))
         render_left = max(raw_start, render_left)
@@ -455,19 +458,114 @@ def _mix_spans(source, rendered, words, spans, rate, token_rate, replacements, p
                np.clip(np.rint(patch), -32768, 32767).astype(np.int16))
 
 
-def inpaint_local(engine, request, edit_spans=None):
+def _f5_masks(words, targets, frame_rate, widen, reserved=None):
+    masks = []
+    lexical_targets = []
+    for start, end in targets:
+        target = (start, end)
+        if widen:
+            previous = next((w for w in reversed(words) if w["end"] <= start), None)
+            following = next((w for w in words if w["start"] >= end), None)
+            if previous and previous is not reserved and start - previous["end"] <= 0.5:
+                start = previous["start"]
+            if following and following is not reserved and following["start"] - end <= 0.5:
+                end = following["end"]
+        # Two buffered masks can now include the same word or round outward
+        # to a shared mel frame. Regenerate the union with its full transcript.
+        if masks and int(start * frame_rate) <= np.ceil(masks[-1].input_end * frame_rate):
+            start = masks[-1].input_start
+            end = max(end, masks[-1].input_end)
+            masks[-1] = EditSpan(start, end, start, end)
+            lexical_targets[-1] = None
+        else:
+            masks.append(EditSpan(start, end, start, end))
+            lexical_targets.append(target)
+    return masks, lexical_targets
+
+
+def _render_f5_excerpt(excerpt, targets, mono, source_rate, device):
+    from playdiffusion.f5_inpainter import F5_FRAME_RATE, render_f5
+
+    words = excerpt.input_word_times
+    widen = not excerpt.preserve_neighbor_words
+    masks, lexical_targets = _f5_masks(words, targets, F5_FRAME_RATE, widen)
+    # F5 needs recorded speech to condition the replacement. On a short
+    # utterance a wider mask can remove every spoken word, leaving only pauses.
+    # Prefer the longest audible context word if we have to reserve a neighbor.
+    reference = []
+    for word in words:
+        a = word["start"] + 1 / F5_FRAME_RATE
+        b = word["end"] - 1 / F5_FRAME_RATE
+        if a >= b or any(x < b and y > a for x, y in targets):
+            continue
+        speech = mono[round(a * source_rate):round(b * source_rate)]
+        if len(speech) and speech.std() >= 16 / 32768:
+            reference.append(word)
+            if all(span.input_start >= b or span.input_end <= a for span in masks):
+                break
+    else:
+        if not reference:
+            raise ValueError("F5 needs at least one audible, unselected reference word near the edit. "
+                             "Select fewer words or include more of the recording and its transcript.")
+        reserved = max(reference, key=lambda w: round((w["end"] - w["start"]) * source_rate))
+        masks, lexical_targets = _f5_masks(words, targets, F5_FRAME_RATE, widen, reserved)
+    rate, pcm, spans = render_f5(excerpt.audio, excerpt.output_text, masks, steps=excerpt.num_steps, device=device)
+    pcm = np.asarray(pcm)
+    duration = len(mono) / source_rate
+    if (rate <= 0 or pcm.dtype != np.int16 or pcm.ndim != 1
+            or abs(len(pcm) - round(duration * rate)) > 1 or len(spans) != len(masks)):
+        raise ValueError("F5 returned inconsistent audio length, format or mask count for the excerpt.")
+    previous_end = 0.0
+    for actual, mask in zip(spans, masks):
+        if not (previous_end <= actual.input_start < actual.input_end <= duration + 1 / rate
+                and -1 / rate <= mask.input_start - actual.input_start <= 1 / F5_FRAME_RATE + 1 / rate
+                and -1 / rate <= actual.input_end - mask.input_end <= 1 / F5_FRAME_RATE + 1 / rate
+                and actual.input_start == actual.output_start and actual.input_end == actual.output_end):
+            raise ValueError("F5 returned inconsistent word boundaries for a fixed-duration replacement.")
+        previous_end = actual.input_end
+    return rate, pcm, spans, lexical_targets, F5_FRAME_RATE
+
+
+def inpaint_f5_with_spans(request, *, device=None):
+    """Run F5 without initializing PlayDiffusion model weights."""
+    if request.inpaint_backend != "f5-tts":
+        raise ValueError("Select F5-TTS to use this editor.")
+    spans = []
+    return inpaint_local(None, request, edit_spans=spans, device=device), spans
+
+
+def inpaint_local(engine, request, edit_spans=None, *, device=None):
+    is_f5 = request.inpaint_backend == "f5-tts"
+    if is_f5 and not request.local_edit:
+        raise ValueError("F5-TTS uses local edits. Enable 'Edit only near changed words'.")
     path = get_resource(request.audio)
     info = sf.info(path)
     rate = info.samplerate
     if rate < 16000:
         raise ValueError("Inpainting requires an input sample rate of at least 16000 Hz.")
-    alignment = jiwer.process_words(unidecode(request.input_text), unidecode(request.output_text))
-    edits = [edit for edit in alignment.alignments[0] if edit.type != "equal"]
+    source_text = request.input_text if is_f5 else unidecode(request.input_text)
+    target_text = request.output_text if is_f5 else unidecode(request.output_text)
+    if is_f5 and not source_text.strip():
+        raise ValueError("F5 needs the source transcript and word times. Run ASR for this recording first.")
+    selected = request.regenerate_word_range
+    if selected is not None:
+        source_text, target_text = " ".join(source_text.split()), " ".join(target_text.split())
+        if not source_text:
+            raise ValueError("Select an ASR word from a nonempty transcript.")
+    alignment = jiwer.process_words(source_text, target_text)
     ref, hyp = alignment.references[0], alignment.hypotheses[0]
+    times = _aligned_times(ref, request.input_word_times, info.duration) if selected or ref != hyp else None
+    edits = word_edits(request, alignment, times or [], fixed_duration=is_f5)
     if edits:
-        times = _aligned_times(ref, request.input_word_times, info.duration)
-        windows = _windows(edits, times, engine) if times else None
+        if times:
+            context = 6 if is_f5 else engine.static_word_buffer + engine.dynamic_word_buffer
+            windows = _windows(edits, times, context, limit_merged_context=is_f5)
+        else:
+            windows = None
         if not windows:
+            if selected is not None or is_f5:
+                raise ValueError("This edit needs ordered ASR words and timestamps matching the input "
+                                 "transcript. Run transcription for this recording again.")
             print("Using full-recording inpainting because local edits lack reliable word boundaries.")
             if request.audio_diagnostics:
                 print("Skipping audio diagnostics because the edit boundaries are unknown.", flush=True)
@@ -502,37 +600,76 @@ def inpaint_local(engine, request, edit_spans=None):
             if right == len(times) and info.duration - last <= 0.5:
                 end = len(original)
             crop, _ = sf.read(path, start=start, stop=end, dtype="float32", always_2d=True)
-            sf.write(excerpt_path, crop.mean(axis=1), rate, subtype="FLOAT")
+            mono = crop.mean(axis=1)
+            sf.write(excerpt_path, mono, rate, subtype="FLOAT")
             excerpt_times = [
                 {**entry, "start": max(0.0, entry["start"] - start / rate), "end": entry["end"] - start / rate}
                 for entry in times[left:right]
             ]
+            selected_here = any(isinstance(edit, SelectedWordEdit) for edit in window.edits)
+            timed_targets = [(times[edit.ref_start_idx]["start"], times[edit.ref_end_idx - 1]["end"])
+                             if edit.type == "substitute" else None for edit in window.edits]
             excerpt = request.model_copy(update={
                 "audio": str(excerpt_path),
                 "input_text": " ".join(ref[left:right]),
                 "output_text": " ".join(hyp[window.hyp_start:window.hyp_end]),
                 "input_word_times": excerpt_times,
+                "regenerate_word_range": selected if selected_here else None,
             })
             print(f"Rendering local edit with {((end - start) / rate):.2f}s of audio context", flush=True)
-            token_spans = []
-            generated_rate, generated = engine._inpaint_full(
-                excerpt, edit_spans=token_spans, preserve_neighbor_words=request.preserve_neighbor_words,
-            )
+            if is_f5:
+                # Word timestamps may fall between samples at an excerpt edge.
+                targets = [(max(0.0, a - start / rate), min(len(crop) / rate, b - start / rate))
+                           for a, b in timed_targets]
+                generated_rate, generated, token_spans, targets, token_rate = _render_f5_excerpt(
+                    excerpt, targets, mono, rate, device,
+                )
+                replacements = [tuple(round(t * rate) for t in target) if target else None for target in targets]
+            else:
+                token_spans = []
+                render_request = excerpt
+                options = {}
+                if selected_here:
+                    # The model plans against the cropped transcript. Diagnostics
+                    # use the original selection to identify the recording's words.
+                    render_request = excerpt.model_copy(update={
+                        "regenerate_word_range": (selected[0] - left, selected[1] - left),
+                    })
+                if selected is not None:
+                    # Preserve the global alignment. Aligning each crop afresh
+                    # can choose a different occurrence when words repeat.
+                    options["planned_edits"] = [
+                        type(edit)(edit.type, edit.ref_start_idx - left, edit.ref_end_idx - left,
+                                   edit.hyp_start_idx - window.hyp_start, edit.hyp_end_idx - window.hyp_start)
+                        for edit in window.edits
+                    ]
+                generated_rate, generated = engine._inpaint_full(
+                    render_request, edit_spans=token_spans, preserve_neighbor_words=request.preserve_neighbor_words,
+                    **options,
+                )
+                token_rate = engine.frame_rate
+                replacements = [tuple(round(t * rate) - start for t in target) if target else None
+                                for target in timed_targets]
             samples = np.asarray(generated).reshape(-1).astype(np.float64)
             if generated_rate != rate:
                 divisor = gcd(rate, generated_rate)
                 samples = resample_poly(samples, rate // divisor, generated_rate // divisor)
 
-            replacements = [tuple(round(t * rate) - start for t in target) if target else None
-                            for target in window.replacements]
+            if is_f5:
+                # The native sample clock can round the full excerpt by a sample
+                # when converting to 24 kHz. Keep both timelines sample aligned.
+                length = end - start
+                if len(samples) < length:
+                    samples = np.pad(samples, (0, length - len(samples)), mode="edge")
+                samples = samples[:length]
             capture_shift = sample_shift
             first_patch = len(output) + 1
             details = []
             preceding_pcm = original[start - 1] if start else None
             following_pcm = original[end] if end < len(original) else None
             for bounds, mixed_pcm in _mix_spans(original[start:end], samples, excerpt_times, token_spans,
-                                                rate, engine.frame_rate, replacements, preceding_pcm, following_pcm,
-                                                preserve_neighbor_words=request.preserve_neighbor_words):
+                                                rate, token_rate, replacements, preceding_pcm, following_pcm,
+                                                preserve_neighbor_words=request.preserve_neighbor_words, fixed_timing=is_f5):
                 left, right = bounds.source
                 if diagnostics is not None:
                     details.append(bounds)

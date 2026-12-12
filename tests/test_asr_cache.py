@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from playdiffusion.asr_cache import lookup_asr, store_asr
+from playdiffusion.qwen_asr_backend import QWEN_ALIGNER, QWEN_BACKEND, QWEN_MODEL
 
 
 class AsrCacheTests(unittest.TestCase):
@@ -35,6 +36,36 @@ class AsrCacheTests(unittest.TestCase):
         self.assertEqual(lookup_asr(self.audio, "OpenAI Whisper API", "large"), ("Hi", self.words))
         record = json.loads(next(self.cache.glob("*.json")).read_text())
         self.assertEqual(record["request"]["model"], "whisper-1")
+
+    def test_qwen_uses_both_model_ids_and_ignores_whisper_dropdown(self):
+        self.assertTrue(store_asr(self.audio, QWEN_BACKEND, "tiny", "Hi!", self.words))
+        record = json.loads(next(self.cache.glob("*.json")).read_text())
+        self.assertEqual(record["request"]["model"], QWEN_MODEL)
+        self.assertEqual(record["request"]["aligner"], QWEN_ALIGNER)
+        self.assertEqual(record["request"]["language"], "English")
+        self.assertEqual(lookup_asr(self.audio, QWEN_BACKEND, "large"), ("Hi!", self.words))
+        self.assertIsNone(lookup_asr(self.audio, *self.local))
+        self.assertIsNone(lookup_asr(self.audio, "OpenAI Whisper API", "large"))
+        with patch("playdiffusion.asr_cache.QWEN_ALIGNER", "changed-aligner"):
+            self.assertIsNone(lookup_asr(self.audio, QWEN_BACKEND, "tiny"))
+
+    def test_qwen_rejects_empty_looped_and_unaligned_edits_on_write_and_read(self):
+        key = (self.audio, QWEN_BACKEND, "tiny")
+        self.assertTrue(store_asr(*key, "Hi", self.words))
+        path = next(self.cache.glob("*.json"))
+        healthy = path.read_text()
+        repeated = [{"word": "Hi", "start": i, "end": i + .5} for i in range(25)]
+        for text, words in [
+            ("", []), ("Hi", []), ("Different", self.words),
+            ("Hi", [{"word": "Hi", "start": 1.0, "end": 1.0}]),
+            ("Hi Hi", self.words * 2), ("Hi " * 25, repeated),
+        ]:
+            with self.subTest(text=text):
+                self.assertFalse(store_asr(*key, text, words))
+                self.assertEqual(lookup_asr(*key), ("Hi", self.words))
+                path.write_text(json.dumps({**json.loads(healthy), "text": text, "word_times": words}))
+                self.assertIsNone(lookup_asr(*key))
+                path.write_text(healthy)
 
     def test_malformed_incompatible_or_wrongly_keyed_entries_are_misses(self):
         store_asr(self.audio, *self.local, "Hi", self.words)

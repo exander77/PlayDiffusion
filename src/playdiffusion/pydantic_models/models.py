@@ -1,6 +1,6 @@
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 class BaseInput(BaseModel):
     output_text: str = Field(
@@ -52,6 +52,11 @@ class BaseInput(BaseModel):
 
 
 class InpaintInput(BaseInput):
+    inpaint_backend: Literal["playdiffusion", "f5-tts"] = "playdiffusion"
+    regenerate_word_range: Optional[tuple[StrictInt, StrictInt]] = Field(
+        default=None, description="Regenerate this zero-based ASR word range (start inclusive, "
+                                  "end exclusive) in addition to changes in the output transcript.",
+    )
     local_edit: bool = Field(
         default=True,
         description="Process audio near each change. Set to false to resynthesize the full recording.",
