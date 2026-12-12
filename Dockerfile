@@ -16,11 +16,10 @@ RUN apt-get update && apt-get install -y \
 # Git LFS setup
 RUN git lfs install
 
-# Install PlayDiffusion
-RUN git clone https://github.com/playht/PlayDiffusion /app/PlayDiffusion
-
-# Set working dir inside repo
 WORKDIR /app/PlayDiffusion
+COPY pyproject.toml LICENSE ./
+COPY src src
+COPY demo demo
 
 # Upgrade pip and install dependencies (including demo)
 RUN pip install --upgrade pip && \

@@ -52,6 +52,19 @@ class BaseInput(BaseModel):
 
 
 class InpaintInput(BaseInput):
+    local_edit: bool = Field(
+        default=True,
+        description="Process audio near each change. Set to false to resynthesize the full recording.",
+    )
+    preserve_neighbor_words: bool = Field(
+        default=True,
+        description="Use adjacent words as context for timestamped local single-word substitutions. "
+                    "Set to false to regenerate adjacent words along with the replacement.",
+    )
+    audio_diagnostics: bool = Field(
+        default=False,
+        description="Save local edit excerpts and diagnostic metadata on the server.",
+    )
     audio: str = Field(
         description="URL to the audio file to inpaint",
     )

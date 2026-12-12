@@ -13,16 +13,41 @@ Requires OPENAI_API_KEY env var for ASR and word timings--you can also use some 
 3. Install package and dependencies: `pip install '.[demo]'` or `uv sync --extra demo`
 4. Run demo: `python demo/gradio-demo.py` or `uv run demo/gradio-demo.py`
 
+## Editing a word in a long recording
+
+The demo remembers your active tab, ASR backend and model, checkboxes, and advanced settings when you return to the same address in the same browser. Inpaint and Text to Speech keep separate sampling settings.
+
+Successful transcriptions and their word timestamps are cached in `./cache/asr` beside the Compose file. Upload the same file and select the same backend and model to reuse its transcript, even if the filename changed. You can also run ASR again to refresh it. For installations without Compose, set `PLAYDIFFUSION_ASR_CACHE_DIR` to choose the cache directory.
+
+If local Whisper gets stuck repeating a word or short phrase, the app tries the recording once more with independent decoding windows and temperature fallback. If the retry cannot recover a usable transcript, the app shows the first result with a warning and skips caching it. Existing local cache entries with such a loop are also skipped. To recover a previous good transcription, select the model that produced it and click **Use cached transcript**.
+
+Run transcription to get word timestamps, change the text, and leave **Edit only near changed words** checked. With **Preserve neighboring words** enabled (the default), a timed single-word substitution regenerates the changed word and uses the surrounding recorded words as model context. Uncheck it to let the model regenerate adjacent words too. Insertions, deletions and multiword changes use the wider context for generation. The splice uses up to 60 ms of crossfade on each side. When the original and synthesized waveforms of an audible neighbor align poorly at a word-only edit, the mixer shortens that side's fade to at most 20 ms to avoid a dip or two overlapping voices. It copies the original stereo audio outside the fades. Local edits return 16-bit PCM at the source sample rate. Transcription still covers the full input.
+
+Local edits use unchanged words in the excerpt to match speech level and tone. For a substitution with identifiable boundaries, the mixer also compares the active speech in the original and generated words. It can raise or lower the replacement by up to 3 dB beyond the initial level match to account for differences in syllable emphasis. This adjustment fades in and out inside the word. Very short or noise-dominated words rely on the initial match. Suitable nearby pauses provide a reference for steady background noise.
+
+After rendering, both players seek to five seconds before the first splice, or to the beginning for an earlier edit. The waveforms highlight each splice, including its crossfades, on their own timelines. Select a region under **Listen to an edited region** to compare the original and edited excerpts.
+
+To investigate an audible edit, enable **Save edit diagnostics** before running the local inpainter. Compose writes to `./diagnostics/` beside the Compose file, with one folder per rendered excerpt in each run. Compare `original.wav`, `raw-render.wav` and `final.wav`. In `levels.json`, the `splices` list gives each splice's positions within those files and the model's regeneration boundaries. The report also includes the excerpt transcript, word timestamps, recording positions and level measurements. Diagnostic capture is off by default.
+
+Uncheck **Edit only near changed words** to resynthesize the full recording with the original algorithm. In Python, set `local_edit=False` on `InpaintInput` for full-recording processing, or set `preserve_neighbor_words=False` for wider local substitutions. The local mode also falls back to full-recording processing when it cannot identify reliable edit boundaries from the word timestamps.
+
 ## Docker / Podman
 
 For an AMD Strix Halo GPU, run the following command from the workspace
 directory containing `compose.yml`. Compose builds `Dockerfile.rocm` from
 the local PlayDiffusion checkout and passes through `/dev/kfd` and `/dev/dri`.
 
+Compose serves Gradio on port 7860 with the public share tunnel disabled.
+To bind to one LAN interface, set `GRADIO_SERVER_NAME` in a `.env` file
+beside `compose.yml` to an IP assigned to the host, for example
+`GRADIO_SERVER_NAME=10.9.8.247`.
+
 ```bash
 docker compose up -d --build
 docker compose logs -f playdiffusion
 ```
+
+The first ROCm build installs the Python dependencies. Subsequent builds reuse that layer while the base image and `pyproject.toml` stay the same. Editing `src/` rebuilds the local PlayDiffusion package offline. Editing only `demo/` copies the updated UI into the image.
 
 The following standalone commands use the NVIDIA image.
 

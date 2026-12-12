@@ -1,6 +1,8 @@
 from dataclasses import dataclass
+from math import ceil, floor
 from typing import Dict, List, Optional
 
+from playdiffusion.edit_spans import EditSpan
 from playdiffusion.models.model_manager import PlayDiffusionModelManager
 from playdiffusion.pydantic_models.models import InpaintInput, TTSInput, RVCInput
 from playdiffusion.utils.audio_utils import Timer, get_vocoder_embedding, load_audio
@@ -22,6 +24,28 @@ class TextDiffChunk:
     # start/end of the *actual* diff (not including dynamic buffer)
     ref_diff_start: int
     ref_diff_end: int
+    word_frames: tuple[int, int] | None = None
+
+
+def _single_word_frames(chunk, output_words, word_times, frame_rate, token_count):
+    if (chunk.type != "substitute" or chunk.ref_end_idx - chunk.ref_start_idx != 1
+            or chunk.hyp_end_idx - chunk.hyp_start_idx != 1):
+        return None
+    word = word_times[chunk.ref_start_idx]
+    target = "".join(c for c in output_words[chunk.hyp_start_idx].lower() if c.isalnum() or c in "'-")
+    if (target == word["word"] or not any(c.isalnum() for c in word["word"])
+            or not any(c.isalnum() for c in target)):
+        return None
+    start, end = word.get("start"), word.get("end")
+    if start is None or end is None:
+        return None
+    # Subtracting the crop origin can turn an exact token boundary into
+    # 47.99999999999. Snap this arithmetic noise, then cover the entire word.
+    start = round(start * frame_rate, 8)
+    end = min(token_count, round(end * frame_rate, 8))
+    if end - start < 1 - 1e-8:
+        return None
+    return floor(start), ceil(end)
 
 
 @dataclass
@@ -185,7 +209,8 @@ class PlayDiffusion():
         print(f"Audio token to syllable ratio: {audio_token_syllable_ratio}")
         return audio_token_syllable_ratio
 
-    def calculate_diff_words(self, text_align, word_times: List[Dict], input_audio_tokens):
+    def calculate_diff_words(self, text_align, word_times: List[Dict], input_audio_tokens, *,
+                             preserve_neighbor_words=False, audio_token_syllable_ratio=None):
         merged_chunks = []  # type: ignore
         last_chunk_end = None
         for chunk in text_align.alignments[0]:
@@ -197,10 +222,23 @@ class PlayDiffusion():
                 hyp_end = chunk.hyp_end_idx
                 ref_diff_start = chunk.ref_start_idx
                 ref_diff_end = chunk.ref_end_idx
+                word_frames = None
+                if preserve_neighbor_words:
+                    word_frames = _single_word_frames(chunk, text_align.hypotheses[0], word_times,
+                                                      self.frame_rate, input_audio_tokens.shape[-1])
+                    # The long-replacement splitter uses the legacy word
+                    # buffer when splitting its prompt into smaller parts.
+                    if word_frames and audio_token_syllable_ratio is not None:
+                        import syllables
+                        n_syllables = syllables.estimate(text_align.hypotheses[0][hyp_start])
+                        if int(n_syllables * audio_token_syllable_ratio) > self.max_audio_frames:
+                            word_frames = None
+                dynamic_buffer = 0 if word_frames else self.dynamic_word_buffer
+                static_buffer = self.static_word_buffer + (self.dynamic_word_buffer - dynamic_buffer)
 
                 # add dynamic word buffer to the start/end of the ref/hyp
                 # unless there is a long silence at some point
-                for i in range(0, self.dynamic_word_buffer):
+                for i in range(0, dynamic_buffer):
                     # break if we're at the start or if we hit a long silence
                     if ref_start - i <= 0:
                         break
@@ -221,7 +259,7 @@ class PlayDiffusion():
                     ref_start -= 1
                     if hyp_start > 0:
                         hyp_start -= 1
-                for i in range(0, self.dynamic_word_buffer):
+                for i in range(0, dynamic_buffer):
                     # break if we're at the end or if we hit a long silence
                     if ref_end + i >= len(word_times):
                         break
@@ -254,22 +292,10 @@ class PlayDiffusion():
                         hyp_end += 1
 
                 # add static word buffer to the start/end of the ref/hyp
-                if ref_start - self.static_word_buffer < 0:
-                    ref_buf_start = 0
-                else:
-                    ref_buf_start = ref_start - self.static_word_buffer
-                if hyp_start - self.static_word_buffer < 0:
-                    hyp_buf_start = 0
-                else:
-                    hyp_buf_start = hyp_start - self.static_word_buffer
-                if ref_end + self.static_word_buffer > len(word_times):
-                    ref_buf_end = len(word_times)
-                else:
-                    ref_buf_end = ref_end + self.static_word_buffer
-                if hyp_end + self.static_word_buffer > len(text_align.hypotheses[0]):
-                    hyp_buf_end = len(text_align.hypotheses[0])
-                else:
-                    hyp_buf_end = hyp_end + self.static_word_buffer
+                ref_buf_start = max(0, ref_start - static_buffer)
+                hyp_buf_start = max(0, hyp_start - static_buffer)
+                ref_buf_end = min(len(word_times), ref_end + static_buffer)
+                hyp_buf_end = min(len(text_align.hypotheses[0]), hyp_end + static_buffer)
 
                 # if start/end buf word is missing a time,
                 # step back/forward til we find one
@@ -288,13 +314,23 @@ class PlayDiffusion():
                     if hyp_buf_end < len(text_align.hypotheses[0]):
                         hyp_buf_end += 1
 
-                # if the chunk is adjacent to the previous chunk, merge them
-                if last_chunk_end is not None and ref_start <= last_chunk_end:
+                # Outward rounding can put both edits in the same acoustic
+                # token even when a very short unchanged word separates them.
+                shared_token = False
+                if merged_chunks and merged_chunks[-1].word_frames and ref_start < len(word_times):
+                    start_time = word_times[ref_start].get("start")
+                    if start_time is not None:
+                        first_frame = word_frames[0] if word_frames else int(start_time * self.frame_rate)
+                        shared_token = first_frame < merged_chunks[-1].word_frames[1]
+                if last_chunk_end is not None and (ref_start <= last_chunk_end or shared_token):
+                    previous_frames = merged_chunks[-1].word_frames
                     merged_chunks[-1].ref_end = ref_end
                     merged_chunks[-1].ref_buf_end = ref_buf_end
                     merged_chunks[-1].hyp_end = hyp_end
                     merged_chunks[-1].hyp_buf_end = hyp_buf_end
                     merged_chunks[-1].ref_diff_end = ref_diff_end
+                    merged_chunks[-1].word_frames = ((previous_frames[0], word_frames[1])
+                                                      if previous_frames and word_frames else None)
                     print("Merged with previous chunk")
                     print(
                         f"Ref text: \
@@ -324,6 +360,7 @@ class PlayDiffusion():
                         hyp_buf_end=hyp_buf_end,
                         ref_diff_start=ref_diff_start,
                         ref_diff_end=ref_diff_end,
+                        word_frames=word_frames,
                     )
                     print("Added new chunk")
                     print(
@@ -478,8 +515,13 @@ class PlayDiffusion():
                 end_silence_frames = min(end_silence_frames, buf_end_frame - end_frame)
             else:
                 end_silence_frames = 0
-            start_frame -= start_silence_frames
-            end_frame += end_silence_frames
+            if chunk.word_frames:
+                start_frame, end_frame = chunk.word_frames
+                buf_start_frame = min(buf_start_frame, start_frame)
+                buf_end_frame = max(buf_end_frame, end_frame)
+            else:
+                start_frame -= start_silence_frames
+                end_frame += end_silence_frames
 
             # keep track of the text at each step, to tokenize and pass to the inpainter
             ref_text = text_align.references[0][ref_start:ref_end]
@@ -559,12 +601,13 @@ class PlayDiffusion():
         print(f"{len(diffs)} diffs to inpaint")
         return diffs
 
-    def do_inpaint(self, diffs: List[InpainterChunk], input_audio_tokens, input):
+    def do_inpaint(self, diffs: List[InpainterChunk], input_audio_tokens, input, edit_spans: Optional[List[EditSpan]] = None):
         import torch
 
         with torch.inference_mode():
             output_chunks = []
-            last_end_frame = -1
+            source_cursor = 0
+            output_length = 0
             for chunk in diffs:
                 start_frame = chunk.start_frame
                 end_frame = chunk.end_frame
@@ -586,13 +629,18 @@ class PlayDiffusion():
                 print(f"Text: {text}")
 
                 # save the previous unchanged audio tokens
-                if start_frame is not None and start_frame > last_end_frame + 1:
+                if start_frame is not None and start_frame > source_cursor:
                     output_chunks.append(
-                        input_audio_tokens[:, last_end_frame + 1 : start_frame]
+                        input_audio_tokens[:, source_cursor:start_frame]
                     )
                     print(f"Unchanged audio tokens shape: {output_chunks[-1].shape}")
+                    output_length += output_chunks[-1].shape[-1]
+                if start_frame is not None:
+                    # Longer replacements may be generated as several contiguous chunks.
+                    edit_input_start = start_frame
+                    edit_output_start = output_length
                 if end_frame is not None:
-                    last_end_frame = end_frame
+                    source_cursor = end_frame
 
                 # assemble the tokens to pass to the inpainter
                 # possibly including static buffer at begin and/or end
@@ -656,15 +704,41 @@ class PlayDiffusion():
                     f"Trimmed inpainted audio token shape: {inpaint_audio_tokens.shape}"
                 )
                 output_chunks.append(inpaint_audio_tokens)
+                output_length += inpaint_audio_tokens.shape[-1]
+                if edit_spans is not None and end_frame is not None:
+                    input_length = input_audio_tokens.shape[-1]
+                    edit_spans.append(EditSpan(
+                        min(edit_input_start, input_length) / self.frame_rate,
+                        min(end_frame, input_length) / self.frame_rate,
+                        edit_output_start / self.frame_rate,
+                        output_length / self.frame_rate,
+                    ))
 
         # save the remaining unchanged audio tokens and concatenate all chunks
-        if input_audio_tokens.shape[-1] > last_end_frame + 1:
-            output_chunks.append(input_audio_tokens[:, last_end_frame + 1 :])
+        if input_audio_tokens.shape[-1] > source_cursor:
+            output_chunks.append(input_audio_tokens[:, source_cursor:])
             print(f"Unchanged audio tokens shape: {output_chunks[-1].shape}")
         return torch.cat(output_chunks, dim=1)
 
 
     def inpaint(self, input: InpaintInput):
+        return self._render_inpaint(input)
+
+    def inpaint_with_spans(self, input: InpaintInput):
+        """Return the usual audio tuple and timing of each rendered edit."""
+        spans: List[EditSpan] = []
+        audio = self._render_inpaint(input, edit_spans=spans)
+        return audio, spans
+
+    def _render_inpaint(self, input, **options):
+        if input.local_edit:
+            from playdiffusion.local_inpaint import inpaint_local
+
+            return inpaint_local(self, input, **options)
+        return self._inpaint_full(input, **options)
+
+    def _inpaint_full(self, input: InpaintInput, edit_spans: Optional[List[EditSpan]] = None, *,
+                      preserve_neighbor_words=False):
         import jiwer
         import torch
         import torchaudio.functional as F
@@ -716,7 +790,9 @@ class PlayDiffusion():
         self.timer("Audio token to syllable ratio")
 
         # merge adjacent diff chunks and calculate static buffer to pass to inpainter
-        merged_chunks = self.calculate_diff_words(text_align, word_times, input_audio_tokens)
+        merged_chunks = self.calculate_diff_words(text_align, word_times, input_audio_tokens,
+                                                  preserve_neighbor_words=preserve_neighbor_words,
+                                                  audio_token_syllable_ratio=audio_token_syllable_ratio)
         self.timer("Prepare word times and diff chunks")
 
         # iterate over the diffs, calculating inputs for the inpainter
@@ -724,7 +800,7 @@ class PlayDiffusion():
         self.timer("Calculate diffs to inpaint")
 
         # generate inpainted audio
-        output_audio_tokens = self.do_inpaint(diffs, input_audio_tokens, input)
+        output_audio_tokens = self.do_inpaint(diffs, input_audio_tokens, input, edit_spans=edit_spans)
         self.timer("Inpainter")
 
         # vocode the output audio

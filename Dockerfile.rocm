@@ -5,14 +5,29 @@ WORKDIR /app/PlayDiffusion
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg git libsndfile1 && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml LICENSE ./
-COPY src src
-COPY demo demo
+COPY pyproject.toml ./
 
-# Keep AMD's matching torch, torchaudio and Triton wheels during resolution.
-RUN python -m pip list --format=freeze | grep -Ei '^(torch|torchaudio|torchvision|triton)==' > /tmp/amd-wheels.txt && \
-    python -m pip install --no-cache-dir -c /tmp/amd-wheels.txt '.[demo]' && \
-    python -c "import gradio, playdiffusion, torch, torchaudio, whisper_timestamped; from librosa.filters import mel; assert torch.version.hip, 'Expected a ROCm PyTorch build'"
+# Resolve the demo and wheel builder once, preserving AMD's matching wheels.
+RUN --mount=type=cache,target=/root/.cache/pip <<'SH'
+set -eu
+python - <<'PY' > /tmp/playdiffusion-requirements.txt
+import tomllib
+
+with open("pyproject.toml", "rb") as file:
+    config = tomllib.load(file)
+project = config["project"]
+print(*config["build-system"]["requires"], *project["dependencies"],
+      *project["optional-dependencies"]["demo"], sep="\n")
+PY
+python -m pip list --format=freeze | grep -Ei '^(torch|torchaudio|torchvision|triton)==' > /tmp/amd-wheels.txt
+python -m pip install -c /tmp/amd-wheels.txt -r /tmp/playdiffusion-requirements.txt
+python -c "import gradio, torch, torchaudio, whisper_timestamped; from librosa.filters import mel; assert torch.version.hip, 'Expected a ROCm PyTorch build'"
+SH
+
+COPY LICENSE ./
+COPY src src
+RUN python -m pip install --no-index --no-deps --no-build-isolation . && python -c "import playdiffusion"
+COPY demo demo
 
 ENV HF_HOME=/app/.cache/huggingface
 EXPOSE 7860
