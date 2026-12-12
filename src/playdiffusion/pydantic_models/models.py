@@ -61,6 +61,14 @@ class InpaintInput(BaseInput):
         default=True,
         description="Process audio near each change. Set to false to resynthesize the full recording.",
     )
+    allow_full_fallback: bool = Field(
+        default=True,
+        description="Allow PlayDiffusion to resynthesize the entire recording if a local text edit lacks word timings.",
+    )
+    keep_video_sync: bool = Field(
+        default=False,
+        description="Fit each local edit to its original duration so later audio stays in sync.",
+    )
     preserve_neighbor_words: bool = Field(
         default=True,
         description="Use adjacent words as context for timestamped local single-word substitutions. "

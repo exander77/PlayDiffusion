@@ -14,6 +14,7 @@ import soundfile as sf
 from unidecode import unidecode
 
 from playdiffusion.audio_diagnostics import new_capture_directory, save_edit_capture
+from playdiffusion.audio_format import encode_patch, normalized_samples, sample_dtype, wav_subtype
 from playdiffusion.context_tone import match_context_tone
 from playdiffusion.edit_spans import EditSpan, SelectedWordEdit, word_edits
 from playdiffusion.utils.get_resource import get_resource
@@ -98,10 +99,6 @@ def _windows(edits, times, context, *, limit_merged_context=False):
         else:
             windows.append(EditWindow(left, right, hyp_left, hyp_right, [edit]))
     return windows
-
-
-def _as_pcm16(samples):
-    return np.clip(np.rint(samples * 32768.0), -32768, 32767).astype(np.int16)
 
 
 def _frame_levels(audio, frame):
@@ -454,8 +451,7 @@ def _mix_spans(source, rendered, words, spans, rate, token_rate, replacements, p
                 if adjacent is not None:
                     patch[-edge:] = patch[-edge:] * (1 - ramp) + adjacent * ramp
         yield (SpliceBounds((splice_left, splice_right), (render_left, render_right),
-                            (left, right), (out_left, out_right)),
-               np.clip(np.rint(patch), -32768, 32767).astype(np.int16))
+                            (left, right), (out_left, out_right)), patch / 32768)
 
 
 def _f5_masks(words, targets, frame_rate, widen, reserved=None):
@@ -483,7 +479,7 @@ def _f5_masks(words, targets, frame_rate, widen, reserved=None):
     return masks, lexical_targets
 
 
-def _render_f5_excerpt(excerpt, targets, mono, source_rate, device):
+def _render_f5_excerpt(excerpt, targets, mono, source_rate, device, **render_options):
     from playdiffusion.f5_inpainter import F5_FRAME_RATE, render_f5
 
     words = excerpt.input_word_times
@@ -509,10 +505,12 @@ def _render_f5_excerpt(excerpt, targets, mono, source_rate, device):
                              "Select fewer words or include more of the recording and its transcript.")
         reserved = max(reference, key=lambda w: round((w["end"] - w["start"]) * source_rate))
         masks, lexical_targets = _f5_masks(words, targets, F5_FRAME_RATE, widen, reserved)
-    rate, pcm, spans = render_f5(excerpt.audio, excerpt.output_text, masks, steps=excerpt.num_steps, device=device)
+    rate, pcm, spans = render_f5(excerpt.audio, excerpt.output_text, masks, steps=excerpt.num_steps,
+                                 device=device, **render_options)
     pcm = np.asarray(pcm)
     duration = len(mono) / source_rate
-    if (rate <= 0 or pcm.dtype != np.int16 or pcm.ndim != 1
+    if (rate <= 0 or pcm.dtype not in (np.int16, np.float32, np.float64) or pcm.ndim != 1
+            or not np.isfinite(pcm).all()
             or abs(len(pcm) - round(duration * rate)) > 1 or len(spans) != len(masks)):
         raise ValueError("F5 returned inconsistent audio length, format or mask count for the excerpt.")
     previous_end = 0.0
@@ -536,6 +534,7 @@ def inpaint_f5_with_spans(request, *, device=None):
 
 def inpaint_local(engine, request, edit_spans=None, *, device=None):
     is_f5 = request.inpaint_backend == "f5-tts"
+    fixed_timing = is_f5 or request.keep_video_sync
     if is_f5 and not request.local_edit:
         raise ValueError("F5-TTS uses local edits. Enable 'Edit only near changed words'.")
     path = get_resource(request.audio)
@@ -563,7 +562,7 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
         else:
             windows = None
         if not windows:
-            if selected is not None or is_f5:
+            if selected is not None or fixed_timing or not request.allow_full_fallback:
                 raise ValueError("This edit needs ordered ASR words and timestamps matching the input "
                                  "transcript. Run transcription for this recording again.")
             print("Using full-recording inpainting because local edits lack reliable word boundaries.")
@@ -573,10 +572,8 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
                 return engine._inpaint_full(request, edit_spans=edit_spans)
             return engine._inpaint_full(request)
 
-    if info.subtype == "PCM_16":
-        original, _ = sf.read(path, dtype="int16", always_2d=True)
-    else:
-        original = _as_pcm16(sf.read(path, dtype="float32", always_2d=True)[0])
+    subtype = wav_subtype(info.subtype)
+    original, _ = sf.read(path, dtype=sample_dtype(subtype), always_2d=True)
     if not edits:
         return rate, original[:, 0] if original.shape[1] == 1 else original
 
@@ -599,8 +596,8 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
                 start = 0
             if right == len(times) and info.duration - last <= 0.5:
                 end = len(original)
-            crop, _ = sf.read(path, start=start, stop=end, dtype="float32", always_2d=True)
-            mono = crop.mean(axis=1)
+            crop = normalized_samples(original[start:end])
+            mono = crop.mean(axis=1).astype(np.float32)
             sf.write(excerpt_path, mono, rate, subtype="FLOAT")
             excerpt_times = [
                 {**entry, "start": max(0.0, entry["start"] - start / rate), "end": entry["end"] - start / rate}
@@ -617,25 +614,27 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
                 "regenerate_word_range": selected if selected_here else None,
             })
             print(f"Rendering local edit with {((end - start) / rate):.2f}s of audio context", flush=True)
+            options = {}
+            if original.dtype != np.int16:
+                options["float_output"] = True
             if is_f5:
                 # Word timestamps may fall between samples at an excerpt edge.
                 targets = [(max(0.0, a - start / rate), min(len(crop) / rate, b - start / rate))
                            for a, b in timed_targets]
                 generated_rate, generated, token_spans, targets, token_rate = _render_f5_excerpt(
-                    excerpt, targets, mono, rate, device,
+                    excerpt, targets, mono, rate, device, **options,
                 )
                 replacements = [tuple(round(t * rate) for t in target) if target else None for target in targets]
             else:
                 token_spans = []
                 render_request = excerpt
-                options = {}
                 if selected_here:
                     # The model plans against the cropped transcript. Diagnostics
                     # use the original selection to identify the recording's words.
                     render_request = excerpt.model_copy(update={
                         "regenerate_word_range": (selected[0] - left, selected[1] - left),
                     })
-                if selected is not None:
+                if selected is not None or request.keep_video_sync:
                     # Preserve the global alignment. Aligning each crop afresh
                     # can choose a different occurrence when words repeat.
                     options["planned_edits"] = [
@@ -650,30 +649,40 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
                 token_rate = engine.frame_rate
                 replacements = [tuple(round(t * rate) - start for t in target) if target else None
                                 for target in timed_targets]
-            samples = np.asarray(generated).reshape(-1).astype(np.float64)
+            # The mixer's level thresholds are in PCM16 units. Keep fractional
+            # values throughout the mix and copy all other samples verbatim.
+            samples = normalized_samples(np.asarray(generated).reshape(-1)) * 32768
             if generated_rate != rate:
                 divisor = gcd(rate, generated_rate)
                 samples = resample_poly(samples, rate // divisor, generated_rate // divisor)
 
-            if is_f5:
-                # The native sample clock can round the full excerpt by a sample
-                # when converting to 24 kHz. Keep both timelines sample aligned.
+            if fixed_timing:
+                # Remove the codec's partial final frame and account for sample
+                # clock rounding. The edit itself must already fit its slot.
+                if not token_spans or any(s.input_start != s.output_start or s.input_end != s.output_end
+                                          for s in token_spans):
+                    raise ValueError("The model returned different edit timings. Try a shorter replacement.")
                 length = end - start
                 if len(samples) < length:
+                    if not len(samples) or length - len(samples) > round(rate / token_rate) + 1:
+                        raise ValueError("The model returned too little audio for the original time interval.")
                     samples = np.pad(samples, (0, length - len(samples)), mode="edge")
                 samples = samples[:length]
             capture_shift = sample_shift
             first_patch = len(output) + 1
             details = []
-            preceding_pcm = original[start - 1] if start else None
-            following_pcm = original[end] if end < len(original) else None
-            for bounds, mixed_pcm in _mix_spans(original[start:end], samples, excerpt_times, token_spans,
-                                                rate, token_rate, replacements, preceding_pcm, following_pcm,
-                                                preserve_neighbor_words=request.preserve_neighbor_words, fixed_timing=is_f5):
+            preceding_pcm = normalized_samples(original[start - 1]) * 32768 if start else None
+            following_pcm = normalized_samples(original[end]) * 32768 if end < len(original) else None
+            for bounds, patch in _mix_spans(crop * 32768, samples, excerpt_times, token_spans,
+                                            rate, token_rate, replacements, preceding_pcm, following_pcm,
+                                            preserve_neighbor_words=request.preserve_neighbor_words, fixed_timing=fixed_timing):
+                mixed_pcm = encode_patch(patch, subtype)
                 left, right = bounds.source
                 if diagnostics is not None:
                     details.append(bounds)
                 splice_start, splice_end = start + left, start + right
+                if fixed_timing and (splice_start < cursor or len(mixed_pcm) != right - left):
+                    raise ValueError("The edit could not fit its original time interval without shifting later audio.")
                 output.extend((original[cursor:splice_start], mixed_pcm))
                 if edit_spans is not None:
                     edit_spans.append(EditSpan(splice_start / rate, splice_end / rate,
@@ -684,8 +693,8 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
             if details:
                 save_edit_capture(
                     diagnostics, edit_index, excerpt=excerpt, rate=rate, vocoder_rate=generated_rate,
-                    source_start=start, output_shift=capture_shift, original=crop,
-                    original_pcm=original[start:end], raw_render=samples,
+                    source_start=start, output_shift=capture_shift, original=original[start:end],
+                    subtype=subtype, raw_render=samples,
                     mixed_patch=np.concatenate(output[first_patch:]),
                     source_bounds=(details[0].source[0], details[-1].source[1]),
                     render_bounds=(details[0].render[0], details[-1].render[1]), splice_details=details,

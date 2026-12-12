@@ -6,7 +6,7 @@ from playdiffusion.edit_spans import EditSpan, SelectedWordEdit, has_speech_gap,
 from playdiffusion.models.model_manager import PlayDiffusionModelManager
 from playdiffusion.pydantic_models.models import InpaintInput, TTSInput, RVCInput
 from playdiffusion.utils.audio_utils import Timer, get_vocoder_embedding, load_audio
-from playdiffusion.utils.save_audio import make_16bit_pcm
+from playdiffusion.utils.save_audio import make_16bit_pcm, vocoder_samples
 
 
 @dataclass
@@ -260,9 +260,7 @@ class PlayDiffusion():
                         break
                     # for an insertion at the very end, use the end time of the audio
                     if ref_start - i == len(word_times):
-                        current_word_start = (
-                            input_audio_tokens.shape[-1] * self.frame_rate
-                        )
+                        current_word_start = input_audio_tokens.shape[-1] / self.frame_rate
                     else:
                         current_word_start = word_times[ref_start - i].get("start")
                     prev_word_end = word_times[ref_start - i - 1].get("end")
@@ -421,7 +419,9 @@ class PlayDiffusion():
             text_align,
             word_times: List[Dict],
             input_audio_tokens,
-            audio_token_syllable_ratio: float,
+            audio_token_syllable_ratio: Optional[float],
+            *,
+            keep_video_sync=False,
     ):
         import numpy as np
         import syllables
@@ -570,14 +570,42 @@ class PlayDiffusion():
             )
             print(f"Text to submit: {text_to_submit}")
 
-            # determine number of phonemes and estimate number of frames for the output
-            n_syllables = syllables.estimate(" ".join(hyp_text))
-            print(f"Hyp syllables: {n_syllables}")
-            n_frames = int(n_syllables * audio_token_syllable_ratio)
+            if keep_video_sync:
+                # The actual mask includes any regenerated neighbors and pauses.
+                # Generate exactly that many tokens, independently for each edit.
+                start_frame = max(0, start_frame)
+                end_frame = min(input_audio_tokens.shape[-1], end_frame)
+                n_frames = end_frame - start_frame
+                if n_frames <= 0 or not hyp_text:
+                    raise ValueError("Keep video sync needs a timed phrase with speech to generate. "
+                                     "Include a neighboring word or turn off Keep video sync.")
+            else:
+                n_syllables = syllables.estimate(" ".join(hyp_text))
+                n_frames = int(n_syllables * audio_token_syllable_ratio)
             print(f"N frames: {n_frames}")
 
-            # crudely split the diff into multiple chunks if it's too long
-            if n_frames > self.max_audio_frames:
+            if keep_video_sync and n_frames > self.max_audio_frames:
+                # Split only the replacement text. The static context belongs
+                # to the outer pieces, and all pieces share one token budget.
+                count = ceil(n_frames / self.max_audio_frames)
+                if len(hyp_text) < count:
+                    raise ValueError("This replacement spans too much time for its text. "
+                                     "Select a shorter interval or turn off Keep video sync.")
+                frames, extra = divmod(n_frames, count)
+                for i, words in enumerate(np.array_split(hyp_text, count)):
+                    first, last = i == 0, i == count - 1
+                    prompt = words.tolist()
+                    if first:
+                        prompt = ref_text_buf[:ref_start - ref_buf_start] + prompt
+                    if last:
+                        prompt += ref_text_buf[ref_end - ref_buf_start:]
+                    diffs.append(InpainterChunk(
+                        start_frame if first else None, end_frame if last else None,
+                        frames + int(i < extra),
+                        buf_start_frame if first else None, buf_end_frame if last else None,
+                        self.mm.tokenizer.encode_normalized_to_tensor(" ".join(prompt)),
+                    ))
+            elif n_frames > self.max_audio_frames:
                 n_subdiffs = 1 + n_frames // self.max_audio_frames
                 sub_words = np.array_split(text_to_submit, n_subdiffs)
                 for i in range(n_subdiffs):
@@ -762,6 +790,8 @@ class PlayDiffusion():
         return audio, spans
 
     def _render_inpaint(self, input, **options):
+        if input.keep_video_sync and not input.local_edit:
+            raise ValueError("Keep video sync requires local editing. Enable 'Edit only near changed words'.")
         if input.inpaint_backend == "f5-tts":
             from playdiffusion.local_inpaint import inpaint_local
 
@@ -775,7 +805,7 @@ class PlayDiffusion():
         return self._inpaint_full(input, **options)
 
     def _inpaint_full(self, input: InpaintInput, edit_spans: Optional[List[EditSpan]] = None, *,
-                      preserve_neighbor_words=False, planned_edits=None):
+                      preserve_neighbor_words=False, planned_edits=None, float_output=False):
         import jiwer
         import torch
         import torchaudio.functional as F
@@ -824,6 +854,13 @@ class PlayDiffusion():
         resampled_wav = F.resample(
             input_wav, orig_freq=sr, new_freq=self.mm.speech_tokenizer_sample_rate
         )
+        if input.keep_video_sync:
+            # XLS-R needs a 25 ms analysis window for each 20 ms token.
+            # Cover the last partial token, then trim the decoded crop to
+            # the source sample count in the local mixer.
+            hop = self.mm.speech_tokenizer_sample_rate // self.frame_rate
+            padding = (-resampled_wav.shape[-1]) % hop + hop // 4
+            resampled_wav = torch.nn.functional.pad(resampled_wav, (0, padding))
         print(f"Resampled wav: {resampled_wav.shape}")
         self.timer("Resample")
         with torch.inference_mode():
@@ -839,7 +876,9 @@ class PlayDiffusion():
         self.timer("Handle word times")
 
         # determine audio-token-to-syllable ratio (excluding long silences)
-        if input.audio_token_syllable_ratio is not None:
+        if input.keep_video_sync:
+            audio_token_syllable_ratio = None
+        elif input.audio_token_syllable_ratio is not None:
             audio_token_syllable_ratio = input.audio_token_syllable_ratio
         else:
             audio_token_syllable_ratio = self.calculate_audio_token_syllable_ratio(word_times)
@@ -853,7 +892,8 @@ class PlayDiffusion():
         self.timer("Prepare word times and diff chunks")
 
         # iterate over the diffs, calculating inputs for the inpainter
-        diffs = self.calculate_diff_frames(merged_chunks, text_align, word_times, input_audio_tokens, audio_token_syllable_ratio)
+        diffs = self.calculate_diff_frames(merged_chunks, text_align, word_times, input_audio_tokens,
+                                           audio_token_syllable_ratio, keep_video_sync=input.keep_video_sync)
         self.timer("Calculate diffs to inpaint")
 
         # generate inpainted audio
@@ -865,8 +905,8 @@ class PlayDiffusion():
             audio_g = self.mm.vocoder(output_audio_tokens, vocoder_emb)
         self.timer("Vocoder")
 
-        # encode audio for output
-        return (self.mm.vocoder.output_frequency, make_16bit_pcm(audio_g).squeeze())
+        samples = vocoder_samples(audio_g.float()) if float_output else make_16bit_pcm(audio_g)
+        return (self.mm.vocoder.output_frequency, samples.squeeze())
 
     def do_split(self, text: str, delimiters: Optional[str] = None):
         if delimiters is None:

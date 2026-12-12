@@ -14,14 +14,18 @@ function loadPreferences() {
     return window.playDiffusionPreferences;
 }
 
-test("change and Run events for the same edit share a revision", () => {
+test("change and Run events agree on the revision for each sync setting", () => {
     const prefs = loadPreferences();
     const first = ["word", {path: "/clip.wav"}, "abc:0"];
     const second = ["word", {path: "/clip.wav"}, "abc:1"];
-    const revision = prefs.editRevision(first);
-    assert.equal(prefs.editRevision(structuredClone(first)), revision);
-    assert.equal(prefs.editRevision(second), revision + 1);
-    assert.equal(prefs.editRevision(first), revision + 2);
+    const revision = prefs.editRevision([...first, true]);
+    const oldState = {latest: 0};
+    for (const [settings, sync, expected] of [[first, true, revision], [first, false, revision + 1],
+                                              [second, false, revision + 2], [first, true, revision + 3]]) {
+        assert.equal(prefs.editRevision([...settings, sync]), expected);
+        const args = [...structuredClone(settings), 0, oldState, sync, "old output"];
+        assert.deepEqual([...prefs.renderRequest(args, settings.length)], [...settings, expected, null, sync]);
+    }
 });
 
 test("full-recording PlayDiffusion enables neighbor preservation for a selected word or phrase", () => {
@@ -36,13 +40,30 @@ test("full-recording PlayDiffusion enables neighbor preservation for a selected 
     }
 });
 
+const fields = [
+    {name: "inpaint_backend", initial: "playdiffusion", choices: ["playdiffusion", "f5-tts"]},
+    {name: "local_edit", initial: true}, {name: "preserve_neighbor_words", initial: true},
+    {name: "audio_diagnostics", initial: false}, {name: "f5.steps", initial: 32, minimum: 1, maximum: 100},
+    {name: "keep_video_sync", initial: true},
+];
+
+test("video sync defaults on and restores the user's choice only in local PlayDiffusion", () => {
+    const prefs = loadPreferences();
+    assert.equal(prefs.restore(fields).at(-1).value, true);
+    prefs.save("keep_video_sync", false);
+    for (const [backend, local, visible] of [["f5-tts", true, false], ["playdiffusion", false, false],
+                                             ["playdiffusion", true, true]]) {
+        prefs.save("inpaint_backend", backend);
+        prefs.save("local_edit", local);
+        const sync = prefs.restore(fields).at(-1);
+        assert.equal(sync.value, false);
+        assert.equal(sync.visible, visible);
+        assert.equal(prefs.inpaintControls(backend, local, false).at(-1).visible, visible);
+    }
+});
+
 test("F5 keeps local diagnostics and neighbor controls available when full-recording PlayDiffusion is saved", () => {
     const prefs = loadPreferences();
-    const fields = [
-        {name: "inpaint_backend", initial: "playdiffusion", choices: ["playdiffusion", "f5-tts"]},
-        {name: "local_edit", initial: true}, {name: "preserve_neighbor_words", initial: true},
-        {name: "audio_diagnostics", initial: false}, {name: "f5.steps", initial: 32, minimum: 1, maximum: 100},
-    ];
     prefs.save("inpaint_backend", "f5-tts");
     prefs.save("local_edit", false);
     prefs.save("preserve_neighbor_words", false);

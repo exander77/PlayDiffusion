@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import soundfile as sf
 
+from playdiffusion import PlayDiffusion
 from playdiffusion.edit_spans import EditSpan
 
 
@@ -48,10 +49,11 @@ class EditedSampleDownloadTests(unittest.TestCase):
         self.run_files = outputs.index(self.files)
         self.clear_files = self.events[self.app.clear_edit_result].outputs.index(self.files)
 
-    def render(self, spans, *, revision=1):
+    def render(self, spans, *, revision=1, backend="playdiffusion"):
         self.engine.inpaint_with_spans.return_value = (self.rate, self.pcm), spans
-        return self.app.run_inpainter("old", "new", [], self.source, 30, 1, 1, .5, .7, 25, False, 10,
-                                      revision=revision, edit_order=self.order)
+        return self.app.run_inpainter("old", "new", [dict(word="old", start=1.0, end=2.0)], self.source,
+                                      30, 1, 1, .5, .7, 25, False, 10,
+                                      inpaint_backend=backend, revision=revision, edit_order=self.order)
 
     def assert_download(self, file, first, stop):
         path = Path(file.path)
@@ -140,3 +142,47 @@ class EditedSampleDownloadTests(unittest.TestCase):
             stale = self.render([EditSpan(1, 2, 1, 2)])
         export.assert_called_once()
         self.assertEqual(stale, self.app.gr.skip())
+
+    def test_local_edit_with_missing_times_cannot_resynthesize_the_whole_recording(self):
+        engine = PlayDiffusion.__new__(PlayDiffusion)
+        engine._inpaint_full = Mock()
+        with patch.object(self.app, "get_inpainter", return_value=engine):
+            with self.assertRaisesRegex(self.app.gr.Error, "timestamps"):
+                self.app.run_inpainter("old", "new", [], self.source, 30, 1, 1, .5, .7, 25, False, 10)
+        engine._inpaint_full.assert_not_called()
+
+    def test_full_wav_downloads_and_both_previews_retain_high_precision(self):
+        controls = self.events[self.app.run_inpainter].outputs
+        player, = [c for c in controls if c.elem_id == "edit-output-audio"]
+        span = EditSpan(3, 3.75, 4, 4.875)
+        for subtype, dtype, channels, backend in (
+            ("PCM_24", "int32", 2, "playdiffusion"), ("PCM_32", "int32", 1, "f5-tts"),
+            ("FLOAT", "float32", 2, "f5-tts"), ("DOUBLE", "float64", 1, "playdiffusion"),
+        ):
+            with self.subTest(subtype=subtype, backend=backend):
+                shape = (self.rate * 10, channels) if channels > 1 else self.rate * 10
+                rng = np.random.default_rng(16)
+                if dtype == "int32":
+                    self.pcm = rng.integers(-(2**30), 2**30, shape, dtype=np.int32)
+                    if subtype == "PCM_24":
+                        self.pcm &= ~255
+                else:
+                    self.pcm = rng.uniform(-.4, .4, shape).astype(dtype)
+                    self.pcm[0] = 1.03333333333
+                source = self.pcm[::-1].copy()
+                sf.write(self.source, source, self.rate, subtype=subtype)
+                with patch("playdiffusion.local_inpaint.inpaint_f5_with_spans",
+                           return_value=((self.rate, self.pcm), [span])):
+                    result = self.render([span], backend=backend)
+                full = player.postprocess(result[controls.index(player)])
+                region, = self.files.postprocess(result[self.run_files]["value"]).root
+                original_ab, edited_ab = [c.postprocess(result[controls.index(c)]["value"])
+                                          for c in self.events[self.app.preview_edit].outputs]
+                for file, samples, first, last in (
+                    (full, self.pcm, 0, 10), (region, self.pcm, 1, 7.875),
+                    (original_ab, source, 2.75, 4), (edited_ab, self.pcm, 3.75, 5.125),
+                ):
+                    info = sf.info(file.path)
+                    self.assertEqual((info.subtype, info.samplerate, info.channels), (subtype, self.rate, channels))
+                    decoded, _ = sf.read(file.path, dtype=dtype)
+                    np.testing.assert_array_equal(decoded, samples[round(first * self.rate):round(last * self.rate)])

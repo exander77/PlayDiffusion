@@ -46,12 +46,18 @@
             }
             return editRevision;
         },
+        renderRequest(args, renderInputCount) {
+            const values = args.slice(0, renderInputCount);
+            // The public callback takes revision and session state before the sync option.
+            const sync = args[renderInputCount + 2];
+            return [...values, this.editRevision([...values, sync]), null, sync];
+        },
         inpaintControls(model, local, current, firstWord) {
             const f5 = model === "f5-tts";
             const enabled = f5 || local;
             const visibility = visible => ({__type__: "update", visible});
             return [visibility(!f5), visibility(f5), visibility(!f5), diagnostics(enabled, current),
-                    {__type__: "update", interactive: enabled || firstWord != null}];
+                    {__type__: "update", interactive: enabled || firstWord != null}, visibility(!f5 && local)];
         },
         restore(fields) {
             const mode = read("mode");
@@ -63,6 +69,8 @@
             values[index] = diagnostics(localControls, values[index]);
             const neighbors = fields.findIndex(field => field.name === "preserve_neighbor_words");
             values[neighbors] = {__type__: "update", value: values[neighbors], interactive: localControls};
+            const sync = fields.findIndex(field => field.name === "keep_video_sync");
+            values[sync] = {__type__: "update", value: values[sync], visible: backend === "playdiffusion" && local};
             return [{__type__: "update", selected: modes.includes(mode) ? mode : "inpaint"}, ...values];
         },
         saveMode() {

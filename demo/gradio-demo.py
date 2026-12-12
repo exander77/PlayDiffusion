@@ -12,6 +12,7 @@ from openai import OpenAI
 
 from playdiffusion import PlayDiffusion, InpaintInput, TTSInput, RVCInput
 from playdiffusion.asr_cache import is_cacheable_transcript, lookup_asr, store_asr
+from playdiffusion.audio_format import sample_dtype, wav_subtype
 from playdiffusion.local_asr import has_repetition_loop, transcribe_local
 from playdiffusion.qwen_asr_backend import QWEN_BACKEND, transcribe_qwen
 import whisper_timestamped as whisper
@@ -158,10 +159,8 @@ def run_inpainter(input_text, output_text, word_times, audio, num_steps, init_te
                   guidance, rescale, topk, use_manual_ratio, audio_token_syllable_ratio,
                   local_edit=True, audio_diagnostics=False, preserve_neighbor_words=True,
                   inpaint_backend="playdiffusion", first_word=None, last_word=None, f5_steps=32,
-                  revision=0, edit_order=None):
+                  revision=0, edit_order=None, keep_video_sync=True):
     import soundfile as sf
-    from gradio.processing_utils import save_audio_to_cache
-    from gradio.utils import get_upload_folder
 
     if not accept_edit_revision(edit_order, revision):
         return gr.skip()
@@ -194,7 +193,8 @@ def run_inpainter(input_text, output_text, word_times, audio, num_steps, init_te
                 **common, num_steps=num_steps, init_temp=init_temp, init_diversity=init_diversity,
                 guidance=guidance, rescale=rescale, topk=topk,
                 audio_token_syllable_ratio=audio_token_syllable_ratio if use_manual_ratio else None,
-                local_edit=local_edit, audio_diagnostics=local_edit and audio_diagnostics,
+                local_edit=local_edit, allow_full_fallback=False, audio_diagnostics=local_edit and audio_diagnostics,
+                keep_video_sync=local_edit and keep_video_sync,
             ))
         except ValueError as error:
             raise gr.Error(f"PlayDiffusion could not render this edit: {error}") from error
@@ -206,8 +206,11 @@ def run_inpainter(input_text, output_text, word_times, audio, num_steps, init_te
         (f"{i + 1} · Input {a:.2f}–{b:.2f} s · Output {c:.2f}–{d:.2f} s", f"{review_id}:{i}")
         for i, (a, b, c, d) in enumerate(ranges)
     ]
-    # Share one cached WAV between the player and the server-side excerpt reader.
-    rendered_path = save_audio_to_cache(result[1], result[0], format="wav", cache_dir=get_upload_folder())
+    source_info = sf.info(audio)
+    rate, samples = result
+    local = inpaint_backend == "f5-tts" or local_edit
+    subtype = wav_subtype(source_info.subtype) if local else "PCM_16"
+    rendered_path = cache_wav("edited.wav", samples, rate, subtype)
     review = (ranges, rendered_path)
     if not is_current_edit(edit_order, revision):
         return gr.skip()
@@ -218,7 +221,7 @@ def run_inpainter(input_text, output_text, word_times, audio, num_steps, init_te
             if not is_current_edit(edit_order, revision):
                 return gr.skip()
             edit_order["review_id"] = review_id
-    return (rendered_path, review, waveform_highlights(ranges, sf.info(audio).duration, len(result[1]) / result[0]),
+    return (rendered_path, review, waveform_highlights(ranges, source_info.duration, len(samples) / rate),
             gr.update(choices=choices, value=choices[0][1] if choices else None, visible=bool(choices)), *previews,
             gr.update(value=files or None, visible=bool(files)))
 
@@ -253,7 +256,18 @@ def compare_words(source, target):
     return f'<table aria-label="Changed words">{heading}<tbody>{"".join(rows)}</tbody></table>'
 
 
-def read_excerpt(path, interval, context, dtype):
+def cache_wav(name, samples, rate, subtype):
+    import soundfile as sf
+    from gradio.processing_utils import save_file_to_cache
+    from gradio.utils import get_upload_folder
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / name
+        sf.write(path, samples, rate, subtype=subtype)
+        return save_file_to_cache(str(path), cache_dir=get_upload_folder())
+
+
+def cache_excerpt(path, interval, context, name):
     import soundfile as sf
 
     start, end = interval
@@ -261,26 +275,18 @@ def read_excerpt(path, interval, context, dtype):
         first = min(len(sound), max(0, round((start - context) * sound.samplerate)))
         last = max(first, min(len(sound), round((end + context) * sound.samplerate)))
         sound.seek(first)
-        return sound.samplerate, sound.read(last - first, dtype=dtype)
+        subtype = wav_subtype(sound.subtype)
+        samples = sound.read(last - first, dtype=sample_dtype(subtype))
+        return cache_wav(name, samples, sound.samplerate, subtype)
 
 
 def save_edited_sample(output, interval, index):
-    import soundfile as sf
-    from gradio.processing_utils import save_file_to_cache
-    from gradio.utils import get_upload_folder
-
-    rate, pcm = read_excerpt(output, interval, 3.0, "int16")
     start, end = interval
     name = f"edited-region-{index + 1:02d}-{start:.3f}s-{end:.3f}s.wav"
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / name
-        sf.write(path, pcm, rate, subtype="PCM_16")
-        return save_file_to_cache(str(path), cache_dir=get_upload_folder())
+    return cache_excerpt(output, interval, 3.0, name)
 
 
 def preview_edit(index, review, source, revision=0, edit_order=None, selection_event=0):
-    import numpy as np
-
     if not is_current_edit(edit_order, revision):
         return gr.skip()
     review_id = edit_order.get("review_id") if edit_order is not None else None
@@ -298,11 +304,10 @@ def preview_edit(index, review, source, revision=0, edit_order=None, selection_e
         return gr.update(value=None, visible=False), gr.update(value=None, visible=False)
     ranges, output = review
     previews = []
-    for path, interval in zip((source, output), (ranges[index][:2], ranges[index][2:])):
+    for label, path, interval in (("original", source, ranges[index][:2]), ("edited", output, ranges[index][2:])):
         # Include the seams and a little surrounding speech for A/B listening.
-        rate, samples = read_excerpt(path, interval, 0.25, "float32")
-        pcm = np.clip(np.rint(samples * 32768), -32768, 32767).astype(np.int16)
-        previews.append(gr.update(value=(rate, pcm), visible=True))
+        preview = cache_excerpt(path, interval, 0.25, f"{label}-preview.wav")
+        previews.append(gr.update(value=preview, visible=True))
     if not is_current_edit(edit_order, revision):
         return gr.skip()
     if edit_order is not None and (edit_order.get("review_id") != review_id or
@@ -400,7 +405,7 @@ def build_modes(demo):
 
             with gr.Row():
                 audio_input = gr.Audio(label="Upload audio to be modified", sources=["upload", "microphone"],
-                                       type="filepath", elem_id="edit-input-audio")
+                                       type="filepath", format=None, elem_id="edit-input-audio")
 
             with gr.Row():
                 asr_submit = gr.Button("Run ASR")
@@ -434,6 +439,8 @@ def build_modes(demo):
             with gr.Row():
                 local_edit = gr.Checkbox(label="Edit only near changed words", value=True,
                                          info="Uncheck to resynthesize the full recording.")
+                keep_video_sync = gr.Checkbox(label="Keep video sync", value=True,
+                                              info="Fit each edit to its original duration so later speech stays in sync. Overrides the manual syllable ratio.")
                 preserve_neighbors = gr.Checkbox(label="Preserve neighboring words", value=True,
                                                  info="Keep words around the edited word or phrase. Uncheck to let the model regenerate nearby words too.")
                 audio_diagnostics = gr.Checkbox(
@@ -443,7 +450,7 @@ def build_modes(demo):
                 inpainter_submit = gr.Button("Run Inpainter")
 
             with gr.Row():
-                audio_output = gr.Audio(label="Output audio", type="filepath", elem_id="edit-output-audio",
+                audio_output = gr.Audio(label="Output audio", type="filepath", format=None, elem_id="edit-output-audio",
                                         interactive=False)
 
             edit_review = gr.State(None)
@@ -457,8 +464,8 @@ def build_modes(demo):
                 region_downloads = gr.File(file_count="multiple", label="Download edited regions (WAV)",
                                            interactive=False, visible=False)
             with gr.Row():
-                input_preview = gr.Audio(label="Original excerpt", interactive=False, visible=False)
-                output_preview = gr.Audio(label="Edited excerpt", interactive=False, visible=False)
+                input_preview = gr.Audio(label="Original excerpt", type="filepath", format=None, interactive=False, visible=False)
+                output_preview = gr.Audio(label="Edited excerpt", type="filepath", format=None, interactive=False, visible=False)
             edit_outputs = [audio_output, edit_review, edit_marks, edit_selector, input_preview, output_preview, region_downloads]
 
             # Show/hide OpenAI key or local model selection
@@ -494,7 +501,7 @@ def build_modes(demo):
             )
             gr.on([local_edit.change, inpaint_backend.change, first_word.change], None,
                   inputs=[inpaint_backend, local_edit, audio_diagnostics, first_word],
-                  outputs=[playdiffusion_options, f5_options, local_edit, audio_diagnostics, preserve_neighbors],
+                  outputs=[playdiffusion_options, f5_options, local_edit, audio_diagnostics, preserve_neighbors, keep_video_sync],
                   js="""(model, local, current, firstWord) => window.playDiffusionPreferences.inpaintControls(model, local, current, firstWord)""",
                   queue=False, api_name=False)
             gr.on([text_input.change, word_times.change, audio_input.change],
@@ -509,19 +516,17 @@ def build_modes(demo):
             clear_words.click(None, outputs=[first_word, last_word], js="() => [null, null]", queue=False, api_name=False)
             render_inputs = [text_input, text_output, word_times, audio_input, *inpaint_advanced_options,
                              local_edit, audio_diagnostics, preserve_neighbors, inpaint_backend, first_word, last_word, f5_steps]
+            form_inputs = [*render_inputs, keep_video_sync]
             # Gradio appends the current output values to the JS arguments.
             # Only the actual inputs identify a particular edit.
-            form_values = f"args.slice(0, {len(render_inputs)})"
-            gr.on([component.change for component in render_inputs], None, inputs=render_inputs, outputs=edit_revision,
-                  js=f"(...args) => [window.playDiffusionPreferences.editRevision({form_values})]",
+            gr.on([component.change for component in form_inputs], None, inputs=form_inputs, outputs=edit_revision,
+                  js=f"(...args) => [window.playDiffusionPreferences.editRevision(args.slice(0, {len(form_inputs)}))]",
                   queue=False, api_name=False)
             edit_revision.change(clear_edit_result, inputs=[edit_revision, edit_order], outputs=edit_outputs,
                                  queue=False, show_progress="hidden", api_name=False)
-            inpainter_submit.click(run_inpainter, inputs=[*render_inputs, edit_revision, edit_order], outputs=edit_outputs,
-                                   js=f"""(...args) => {{
-                                       const values = {form_values};
-                                       return [...values, window.playDiffusionPreferences.editRevision(values), null];
-                                   }}""")
+            inpainter_submit.click(run_inpainter, inputs=[*render_inputs, edit_revision, edit_order, keep_video_sync],
+                                   outputs=edit_outputs,
+                                   js=f"(...args) => window.playDiffusionPreferences.renderRequest(args, {len(render_inputs)})")
             inpainter_submit.click(None, outputs=region_downloads, js='() => [{__type__: "update", value: null, visible: false}]',
                                    queue=False, api_name=False)
             edit_selector.input(preview_edit, inputs=[edit_selector, edit_review, audio_input, edit_revision, edit_order, selection_event],
@@ -577,7 +582,7 @@ def build_modes(demo):
     settings = {"asr_backend": asr_backend, "whisper_model": whisper_model,
                 "inpaint_backend": inpaint_backend, "f5.steps": f5_steps,
                 "local_edit": local_edit, "audio_diagnostics": audio_diagnostics,
-                "preserve_neighbor_words": preserve_neighbors}
+                "preserve_neighbor_words": preserve_neighbors, "keep_video_sync": keep_video_sync}
     advanced_names = ("steps", "temperature", "diversity", "guidance", "rescale", "topk", "manual_ratio", "ratio")
     for mode, components in (("inpaint", inpaint_advanced_options), ("tts", tts_advanced_options)):
         settings.update((f"{mode}.{name}", component) for name, component in zip(advanced_names, components, strict=True))

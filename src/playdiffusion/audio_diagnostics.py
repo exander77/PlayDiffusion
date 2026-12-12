@@ -10,6 +10,8 @@ from uuid import uuid4
 import numpy as np
 import soundfile as sf
 
+from playdiffusion.audio_format import normalized_samples
+
 
 def new_capture_directory():
     try:
@@ -25,7 +27,7 @@ def new_capture_directory():
 
 def _levels(samples):
     """Measure normalized samples without changing their level. Zero is -infinity dBFS."""
-    data = np.asarray(samples, dtype=np.float64)
+    data = normalized_samples(samples)
     if data.ndim == 1:
         data = data[:, None]
     peak = np.max(np.abs(data), axis=0, initial=0)
@@ -42,7 +44,7 @@ def _interval(start, end, rate):
 
 
 def save_edit_capture(directory, index, *, excerpt, rate, vocoder_rate, source_start,
-                      output_shift, original, original_pcm, raw_render, mixed_patch,
+                      output_shift, original, subtype, raw_render, mixed_patch,
                       source_bounds, render_bounds, splice_details):
     """Publish a complete comparison or log a capture failure and continue inference."""
     try:
@@ -50,12 +52,12 @@ def save_edit_capture(directory, index, *, excerpt, rate, vocoder_rate, source_s
         raw_left = min(len(raw_render), max(0, render_bounds[0]))
         raw_right = min(len(raw_render), max(raw_left, render_bounds[1]))
         final_right = left + len(mixed_patch)
-        final = np.concatenate((original_pcm[:left], mixed_patch, original_pcm[right:]))
+        final = np.concatenate((original[:left], mixed_patch, original[right:]))
         raw_normalized = np.asarray(raw_render, dtype=np.float32) / 32768
         output_start = source_start + output_shift
         generation_fields = {"inpaint_backend", "num_steps", "preserve_neighbor_words"}
         if excerpt.inpaint_backend == "playdiffusion":
-            generation_fields.update(("guidance", "init_temp", "init_diversity", "topk", "rescale",
+            generation_fields.update(("guidance", "init_temp", "init_diversity", "topk", "rescale", "keep_video_sync",
                                       "audio_token_syllable_ratio"))
         report = {
             "sample_rate_hz": rate,
@@ -93,16 +95,18 @@ def save_edit_capture(directory, index, *, excerpt, rate, vocoder_rate, source_s
         with TemporaryDirectory(prefix=".writing-", dir=directory) as tmp:
             stage = Path(tmp) / destination.name
             stage.mkdir()
-            for name, audio, subtype, begin, end in (
-                ("original.wav", original, "FLOAT", left, right),
+            for name, audio, file_subtype, begin, end in (
+                ("original.wav", original, subtype, left, right),
                 ("raw-render.wav", raw_normalized, "FLOAT", raw_left, raw_right),
-                ("final.wav", final, "PCM_16", left, final_right),
+                ("final.wav", final, subtype, left, final_right),
             ):
-                sf.write(stage / name, audio, rate, subtype=subtype)
+                sf.write(stage / name, audio, rate, subtype=file_subtype)
                 region = audio[begin:end]
                 report["files"][name] = {
+                    "subtype": file_subtype,
+                    "channels": audio.shape[1] if audio.ndim == 2 else 1,
                     "splice_in_file": _interval(begin, end, rate),
-                    "splice_levels_per_channel": _levels(region / 32768 if subtype == "PCM_16" else region),
+                    "splice_levels_per_channel": _levels(region),
                 }
             (stage / "levels.json").write_text(json.dumps(report, indent=2, allow_nan=False),
                                                 encoding="utf-8")

@@ -55,8 +55,8 @@ def _edit_mask(spans, duration, audio_frames):
     return keep, actual
 
 
-def render_f5(audio_path, target_text, spans, *, steps=32, device=None):
-    """Render the full local excerpt and return 24 kHz mono PCM16 and its actual edit spans."""
+def render_f5(audio_path, target_text, spans, *, steps=32, device=None, float_output=False):
+    """Return the 24 kHz mono excerpt as PCM16 or unquantized samples, plus its edit spans."""
     import torch
 
     if not target_text.strip() or steps < 1:
@@ -107,5 +107,7 @@ def render_f5(audio_path, target_text, spans, *, steps=32, device=None):
         wave = f5.vocoder.decode(mel.transpose(1, 2).float())[0].cpu().numpy()
     if wave.ndim != 1 or len(wave) < samples or not np.isfinite(wave[:samples]).all():
         raise RuntimeError("The F5 vocoder returned incomplete or non-finite audio.")
+    if float_output:
+        return _SAMPLE_RATE, wave[:samples].astype(np.float32) / gain, actual
     pcm = np.rint(wave[:samples] * (32768.0 / gain)).clip(-32768, 32767).astype(np.int16)
     return _SAMPLE_RATE, pcm, actual
