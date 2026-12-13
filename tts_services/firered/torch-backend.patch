@@ -1,0 +1,38 @@
+diff --git a/fireredtts3/llm/fireredtts3_base.py b/fireredtts3/llm/fireredtts3_base.py
+--- a/fireredtts3/llm/fireredtts3_base.py
++++ b/fireredtts3/llm/fireredtts3_base.py
+@@ -48,3 +48,3 @@
+     "vocab_size": 151936,
+-    "attn_implementation": "flash_attention_2",
++    "attn_implementation": "sdpa",
+ }
+@@ -193,3 +193,4 @@
+     # Core LLM-DiT AR Loop
+     @torch.no_grad()
++    @torch.autocast(device_type="cpu", dtype=torch.bfloat16)
+     def generate(
+@@ -266,3 +267,3 @@
+     def __init__(self, pretrained_model_dir: str):
+-        self.device = torch.device('cuda')
++        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+         # RedAE
+@@ -275,3 +276,5 @@
+         assert os.path.exists(tts_model_dir), f'{tts_model_dir} not found'
+-        self.tts_core = FireRedTTS3BaseCore.from_pretrained(tts_model_dir)
++        # Keep the CPU fallback's recurrent 2.1B parameter core in bfloat16.
++        dtype = torch.bfloat16 if self.device.type == 'cpu' else torch.float32
++        self.tts_core = FireRedTTS3BaseCore.from_pretrained(tts_model_dir, dtype=dtype)
+         self.tts_core.to(self.device)
+diff --git a/fireredtts3/redae/redae.py b/fireredtts3/redae/redae.py
+--- a/fireredtts3/redae/redae.py
++++ b/fireredtts3/redae/redae.py
+@@ -36,3 +36,3 @@
+             num_key_value_heads=num_key_value_heads,
+-            attn_implementation='flash_attention_2',
++            attn_implementation='sdpa',
+         )
+@@ -121,3 +121,3 @@
+             use_sliding_window=use_sliding_window,
+-            attn_implementation='flash_attention_2',
++            attn_implementation='sdpa',
+         )

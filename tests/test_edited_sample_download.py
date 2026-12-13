@@ -143,6 +143,40 @@ class EditedSampleDownloadTests(unittest.TestCase):
         export.assert_called_once()
         self.assertEqual(stale, self.app.gr.skip())
 
+    def test_full_wav_filename_identifies_source_backend_and_output_interval(self):
+        controls = self.events[self.app.run_inpainter].outputs
+        player, = [c for c in controls if c.elem_id == "edit-output-audio"]
+        span = EditSpan(3, 3.75, 4, 4.875)
+        several = [EditSpan(0, .625, 0, 2.625), span, EditSpan(15.5, 16, 17.5, 18)]
+        self.source = str(Path(self.source).rename(Path(self.source).with_name("Scene 03.wav")))
+        for backend, spans, expected in (
+            ("playdiffusion", [span], "Scene 03-edited-playdiffusion-4.000s-4.875s.wav"),
+            ("f5-tts", [span], "Scene 03-edited-f5-tts-4.000s-4.875s.wav"),
+            ("playdiffusion", several, "Scene 03-edited-playdiffusion-3-regions-0.000s-18.000s.wav"),
+            ("playdiffusion", [], "Scene 03-render-playdiffusion.wav"),
+        ):
+            with self.subTest(expected=expected), patch("playdiffusion.local_inpaint.inpaint_f5_with_spans",
+                    return_value=((self.rate, self.pcm), spans)):
+                result = self.render(spans, backend=backend)
+                full = player.postprocess(result[controls.index(player)])
+                self.assertEqual(Path(full.path).name, expected)
+                self.assertEqual(full.orig_name, expected)
+                if spans:
+                    regions = self.files.postprocess(result[self.run_files]["value"]).root
+                    self.assertEqual([f.orig_name for f in regions], [
+                        f"edited-region-{i:02d}-{s.output_start:.3f}s-{s.output_end:.3f}s.wav"
+                        for i, s in enumerate(spans, 1)
+                    ])
+
+        source = Path(self.source)
+        self.source = str(source.rename(source.with_name("録" * 75 + ".wav")))
+        result = self.render([span])
+        full = player.postprocess(result[controls.index(player)])
+        name = Path(full.path).name
+        self.assertTrue(name.startswith("録"))
+        self.assertTrue(name.endswith("-edited-playdiffusion-4.000s-4.875s.wav"))
+        self.assertLessEqual(len(name.encode("utf-8")), 200)
+
     def test_local_edit_with_missing_times_cannot_resynthesize_the_whole_recording(self):
         engine = PlayDiffusion.__new__(PlayDiffusion)
         engine._inpaint_full = Mock()

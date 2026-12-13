@@ -31,7 +31,9 @@ class ReplacementLevelTest(unittest.TestCase):
         return (envelope[:, None] * self.frame).ravel()
 
     def render(self, original, generated, words, output_text, spans):
-        stereo = np.rint(original[:, None] * [0.8, 1.0]).astype(np.int16)
+        if original.ndim == 1:
+            original = original[:, None] * [0.8, 1.0]
+        stereo = np.rint(original).astype(np.int16)
         sf.write(self.path, stereo, self.rate)
         request = InpaintInput(audio=str(self.path), input_text=" ".join(w["word"] for w in words),
                                output_text=output_text, input_word_times=words)
@@ -83,6 +85,40 @@ class ReplacementLevelTest(unittest.TestCase):
     def test_matched_word_needs_no_gain_change(self):
         source, mixed = self.mix(self.word(2), self.word(2, frames=40))
         np.testing.assert_allclose(self.rms(mixed), self.rms(source), rtol=.02)
+
+    def test_speaker_turn_uses_the_original_words_stereo_position(self):
+        words = [dict(word=w, start=i * .4, end=(i + 1) * .4) for i, w in enumerate("a b c d e".split())]
+        audio = np.tile(self.word(frames=20), len(words))
+        target = slice(round(.8 * self.rate), round(1.2 * self.rate))
+        span = EditSpan(.8, 1.2, .8, 1.2)
+        for context, speaker in (([0, 1], [1, 0]), ([1, 0], [0, 1]), ([.1, 1], [1, .1]), ([1, 0], [.7, .7])):
+            with self.subTest(speaker=speaker):
+                original = audio[:, None] * context
+                original[target] = audio[target, None] * speaker
+                source, mixed = self.render(original, audio, words, "a b new d e", [span])
+                self.assertEqual(len(mixed), len(source))
+                np.testing.assert_allclose(self.rms(mixed[target]), self.rms(source[target]), atol=1)
+
+    def test_unequal_room_noise_does_not_set_the_speaker_position(self):
+        tone = self.word(frames=20)
+        generated = np.concatenate((tone, np.zeros_like(tone), tone, tone))
+        words = [dict(word=w, start=a, end=b) for w, a, b in (
+            ("say", 0, .4), ("this", .8, 1.2), ("again", 1.2, 1.6))]
+        room = np.random.default_rng(42).normal(size=(len(generated), 2)) * [30, 120]
+        target = slice(round(.8 * self.rate), round(1.2 * self.rate))
+        for voiced in (True, False):
+            with self.subTest(voiced=voiced):
+                original = generated[:, None] * [0, 1] + room
+                original[target] = room[target]
+                if voiced:
+                    original[target, 0] += tone
+                source, mixed = self.render(original, generated, words, "say new again", [EditSpan(.8, 1.2, .8, 1.2)])
+                if voiced:
+                    # Preserve the left speaker and the (much louder) right room tone.
+                    np.testing.assert_allclose(self.rms(mixed[target]), self.rms(source[target]), rtol=.12)
+                else:
+                    # A noise-only target supplies no pan information. Use the context.
+                    np.testing.assert_allclose(self.rms(mixed[target]), self.rms(source[:len(tone)]), rtol=.12)
 
     def test_isolated_plosive_does_not_reduce_the_rest_of_a_matched_word(self):
         generated = self.word()

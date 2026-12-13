@@ -112,6 +112,52 @@ class AudioDiagnosticsTest(unittest.TestCase):
                 self.assertLess(detail[splice_key]["start_frame"], detail[model_key]["start_frame"])
                 self.assertGreater(detail[splice_key]["end_frame_exclusive"], detail[model_key]["end_frame_exclusive"])
 
+    def test_merge_retains_gain_matching_and_short_fades_for_a_separate_word(self):
+        words = [f"word{i}" for i in range(9)]
+        changed = words.copy()
+        changed[1], changed[3], changed[6] = "one", "three", "six"
+        request = self.request.model_copy(update={
+            "input_text": " ".join(words), "output_text": " ".join(changed),
+            "input_word_times": [dict(word=w, start=i * .4, end=(i + 1) * .4) for i, w in enumerate(words)],
+            "keep_video_sync": True, "preserve_neighbor_words": True, "audio_diagnostics": True,
+        })
+        t = np.arange(round(3.6 * self.rate)) / self.rate
+        original = np.rint(3000 * np.sin(2 * np.pi * 200 * t)).astype(np.int16)
+        sf.write(request.audio, original, self.rate)
+        raw = original.copy()
+        a, b = round(2.4 * self.rate), round(2.8 * self.rate)
+        # Only the last target is too loud. The unrelated generated vowels
+        # immediately around it must also trigger shorter fades.
+        raw[a:b] *= 3
+        margin = round(.06 * self.rate)
+        for region in (slice(a - margin, a), slice(b, b + margin)):
+            raw[region] = np.rint(3000 * np.sin(2 * np.pi * 500 * t[region]))
+
+        def render(excerpt, edit_spans, **kwargs):
+            edit_spans.extend([EditSpan(.4, 1.6, .4, 1.6), EditSpan(2.4, 2.8, 2.4, 2.8)])
+            return self.rate, raw
+
+        self.engine._inpaint_full = render
+        (_, result), marks = self.engine.inpaint_with_spans(request)
+        self.assertEqual(len(result), len(original))
+        np.testing.assert_array_equal(result[a:b], original[a:b])
+        report_path, = self.root.glob("*/edit-*/levels.json")
+        report = json.loads(report_path.read_text())
+        self.assertEqual(report["generation_settings"]["reference_context"], "both")
+        merged, isolated = report["splices"]
+        self.assertEqual(merged["mix"]["word_match"], "no_single_replacement")
+        mix = isolated["mix"]
+        self.assertEqual(mix["word_match"], "matched")
+        np.testing.assert_allclose(mix["word_gain_per_channel"], [1 / 3], atol=1e-4)
+        self.assertEqual(mix["crossfade_in_frames"], round(.02 * self.rate))
+        self.assertEqual(mix["crossfade_out_frames"], round(.02 * self.rate))
+        self.assertAlmostEqual(marks[1].output_start, 2.38)
+        self.assertAlmostEqual(marks[1].output_end, 2.82)
+        for key, samples in (("original", original), ("raw_render", raw), ("final", result)):
+            region = samples[round(2.38 * self.rate):round(2.82 * self.rate)].astype(float) / 32768
+            expected = 20 * np.log10(np.sqrt(np.mean(region ** 2)))
+            self.assertAlmostEqual(isolated["levels_per_channel"][key]["rms_dbfs"][0], expected)
+
     def test_comparison_files_and_metadata_match_the_published_audio(self):
         (rate, output), spans = self.capture()
         runs = list(self.root.iterdir())

@@ -57,9 +57,18 @@ class InpaintInput(BaseInput):
         default=None, description="Regenerate this zero-based ASR word range (start inclusive, "
                                   "end exclusive) in addition to changes in the output transcript.",
     )
+    regenerate_word_ranges: list[tuple[StrictInt, StrictInt]] = Field(
+        default_factory=list,
+        description="Regenerate these zero-based ASR word ranges (start inclusive, end exclusive) "
+                    "alongside regenerate_word_range and any edits in the output transcript.",
+    )
     local_edit: bool = Field(
         default=True,
         description="Process audio near each change. Set to false to resynthesize the full recording.",
+    )
+    reference_context: Literal["both", "before", "after"] = Field(
+        default="both",
+        description="Use neighboring speech on both sides, before or after a local edit as model context.",
     )
     allow_full_fallback: bool = Field(
         default=True,
@@ -95,6 +104,11 @@ class InpaintInput(BaseInput):
         ],
         default=[],
     )
+
+    @property
+    def has_word_selection(self) -> bool:
+        return self.regenerate_word_range is not None or bool(self.regenerate_word_ranges)
+
 
 class TTSInput(BaseInput):
     voice: str = Field(

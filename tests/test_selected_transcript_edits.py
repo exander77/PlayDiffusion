@@ -90,6 +90,113 @@ class SelectedTranscriptEditsTests(unittest.TestCase):
         self.assertGreater(mark.input_start, self.times[start]["start"] - 2)
         self.assertLess(mark.input_end, self.times[stop - 1]["end"] + 2)
 
+    def test_speaker_context_limits_audio_and_text_for_each_edit(self):
+        # A step at every second makes a one-word error in the actual crop
+        # visible even when the underlying tone is periodic.
+        self.original += np.repeat(np.arange(len(self.words), dtype=np.int16), self.rate)
+        sf.write(self.request.audio, self.original, self.rate)
+        crops = []
+
+        def capture(path, *_):
+            # Context files are normalized float WAVs. Compare in PCM16 units.
+            crops.append(sf.read(path)[0] * 32768)
+            return torch.zeros(1)
+
+        def f5(path, *args, **kwargs):
+            capture(path)
+            return self.render_f5(path, *args, **kwargs)
+
+        self.enterContext(patch("playdiffusion.inference.get_vocoder_embedding", side_effect=capture))
+        self.f5.side_effect = f5
+        target = self.words.copy()
+        target[23] = "hello"
+        for backend in ("playdiffusion", "f5-tts"):
+            for side in ("before", "after"):
+                with self.subTest(backend=backend, side=side):
+                    crops.clear()
+                    self.request = self.request.model_copy(update={"reference_context": side, "keep_video_sync": True})
+                    prompts, marks = self.run_edit(backend, target, (20, 21))
+                    self.assertEqual(len(crops), 2)
+                    self.assertEqual(len(marks), 2)
+                    for i, crop, prompt, mark in zip((20, 23), crops, prompts, marks):
+                        self.assertEqual((mark.input_start, mark.input_end), (mark.output_start, mark.output_end))
+                        self.assert_covers(mark, i, i + 1)
+                        if side == "after":
+                            start = round(self.times[i]["start"] * self.rate)
+                            np.testing.assert_array_equal(crop, self.original[start:start + len(crop)])
+                            self.assertNotIn(self.words[i - 1], prompt.split())
+                            self.assertIn(self.words[i + 1], prompt.split())
+                        else:
+                            end = round(self.times[i]["end"] * self.rate)
+                            np.testing.assert_array_equal(crop, self.original[end - len(crop):end])
+                            self.assertIn(self.words[i - 1], prompt.split())
+                            self.assertNotIn(self.words[i + 1], prompt.split())
+
+    def test_directional_phrase_and_insertion_use_original_word_indices(self):
+        for side in ("before", "after"):
+            with self.subTest(side=side):
+                self.request = self.request.model_copy(update={"reference_context": side})
+                target = self.words.copy()
+                target[20:21] = ["two", "words"]
+                (prompt,), (mark,) = self.run_edit("playdiffusion", target)
+                self.assertIn("two words", prompt)
+                self.assert_covers(mark, 20, 21)
+                target = self.words.copy()
+                target.insert(0 if side == "after" else len(target), "extra")
+                (prompt,), _ = self.run_edit("playdiffusion", target)
+                self.assertIn("extra", prompt)
+
+    def test_directional_edits_require_usable_reference_on_requested_side(self):
+        for backend in ("playdiffusion", "f5-tts"):
+            for side, index in (("after", len(self.words) - 1), ("before", 0)):
+                self.request = self.request.model_copy(update={"reference_context": side})
+                with self.subTest(backend=backend, side=side), self.assertRaisesRegex(ValueError, "Both sides"):
+                    self.run_edit(backend, self.words, (index, index + 1))
+        target = self.words.copy()
+        target[20] = "another"
+        with self.assertRaisesRegex(ValueError, "timestamps"):
+            self.engine.inpaint(self.request.model_copy(update={"output_text": " ".join(target), "input_word_times": []}))
+        with self.assertRaisesRegex(ValueError, "local editing"):
+            self.engine.inpaint(self.request.model_copy(update={"output_text": " ".join(target), "local_edit": False}))
+        silent = self.original.copy()
+        silent[:20 * self.rate] = 0
+        sf.write(self.request.audio, silent, self.rate)
+        with self.assertRaisesRegex(ValueError, "audible reference"):
+            self.run_edit("playdiffusion", target)
+        self.engine.mm.inpainter.generate.assert_not_called()
+        self.f5.assert_not_called()
+
+    def test_insertion_does_not_reuse_the_following_edits_leading_pause(self):
+        target = self.words.copy()
+        target[21] = "tomorrow"
+        target.insert(20, "dear")
+        self.request = self.request.model_copy(update={
+            "reference_context": "before", "keep_video_sync": True, "preserve_neighbor_words": False,
+        })
+        prompts, (first, second) = self.run_edit("playdiffusion", target)
+        self.assertIn("dear", prompts[0].split())
+        self.assertIn("tomorrow", prompts[1].split())
+        self.assertLessEqual(first.input_end, second.input_start)
+
+    def test_dense_native_edits_keep_crops_short_and_preserve_untouched_audio(self):
+        target = self.words.copy()
+        changed = list(range(3, 46, 4))
+        for index in changed:
+            target[index] = f"new{index}"
+        for sync in (True, False):
+            with self.subTest(sync=sync):
+                self.request = self.request.model_copy(update={"keep_video_sync": sync})
+                prompts, marks = self.run_edit("playdiffusion", target)
+                crops = self.engine.mm.speech_tokenizer.waveform_to_units.call_args_list
+                self.assertGreater(len(crops), 1)
+                self.assertLessEqual(max(c.args[0].numel() for c in crops), 16 * self.rate)
+                self.assertEqual(len(marks), len(changed))
+                for index, prompt, mark in zip(changed, prompts, marks, strict=True):
+                    self.assertIn(target[index], prompt.split())
+                    self.assert_covers(mark, index, index + 1)
+                    if sync:
+                        self.assertEqual((mark.input_start, mark.input_end), (mark.output_start, mark.output_end))
+
     def test_selected_phrase_between_word_count_changes_stays_on_its_original_occurrence(self):
         target = self.words.copy()
         target[37:39] = ["sunset"]

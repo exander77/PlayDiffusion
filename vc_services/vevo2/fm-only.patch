@@ -1,0 +1,76 @@
+diff --git a/models/codec/melvqgan/melspec.py b/models/codec/melvqgan/melspec.py
+index 0cfa6b8..2af872b 100755
+--- a/models/codec/melvqgan/melspec.py
++++ b/models/codec/melvqgan/melspec.py
+@@ -5,5 +5,4 @@
+
+ import torch
+-import pyworld as pw
+ import numpy as np
+ import soundfile as sf
+diff --git a/models/svc/vevo2/vevo2_utils.py b/models/svc/vevo2/vevo2_utils.py
+index 9ce0f9e..4fb01df 100644
+--- a/models/svc/vevo2/vevo2_utils.py
++++ b/models/svc/vevo2/vevo2_utils.py
+@@ -4,10 +4,8 @@ import librosa
+ import torch
+ import torchaudio
+-import accelerate
+-import safetensors
++from safetensors.torch import load_file
+ import numpy as np
+ import os
+ import yaml
+-from IPython.display import display, Audio
+
+ import torchvision
+@@ -27,5 +25,5 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
+ from utils.util import load_config
+ from models.svc.vevo2.qwen_utils import gen_chat_prompt
+-from evaluation.metrics.f0.f0_corr import extract_f0_hz
++from whisper_encoder import load_encoder
+
+ from transformers.utils import is_flash_attn_2_available
+@@ -122,5 +120,8 @@ def build_vocoder_model(cfg, device):
+ def load_checkpoint(build_model_func, cfg, ckpt_path, device):
+     model = build_model_func(cfg, device)
+-    accelerate.load_checkpoint_and_dispatch(model, ckpt_path)
++    # The tokenizer checkpoint also contains unused decoder weights. Load all
++    # inference keys strictly and keep the mapped tensors on CPU to avoid a copy.
++    state = load_file(os.path.join(ckpt_path, "model.safetensors"))
++    model.load_state_dict({k: state[k] for k in model.state_dict()}, assign=device.type == "cpu")
+     return model
+
+@@ -156,4 +157,5 @@ def load_wav(wav_path, device, used_duration=None):
+
+ def display_audio_in_notebook(wav, rate=24000):
++    from IPython.display import display, Audio
+     display(Audio(wav, rate=rate))
+
+@@ -277,4 +279,5 @@ class Vevo2InferencePipeline:
+                 self.fmt_use_text_as_condition = False
+
++            self.fmt_cfg.model.coco.whisper_stats_path = os.path.join(fmt_ckpt_path, 'whisper_stats.pt')
+             self.init_coco_tokenizer()
+
+@@ -289,6 +292,5 @@ class Vevo2InferencePipeline:
+     def init_coco_tokenizer(self):
+         ## Whisper ##
+-        self.whisper_model = whisper.load_model("medium", self.device)  # 1024 dim
+-        self.whisper_model.eval()
++        self.whisper_encoder = load_encoder(self.device)
+
+         self.use_normed_whisper = getattr(
+@@ -369,5 +371,5 @@ class Vevo2InferencePipeline:
+         with torch.no_grad():
+             # (batch, 1500, 1024)
+-            features = self.whisper_model.embed_audio(batch_mel)
++            features = self.whisper_encoder(batch_mel)
+
+         max_len = int(frame_lens.max().item())
+@@ -494,4 +496,5 @@ class Vevo2InferencePipeline:
+             return 0
+
++        from evaluation.metrics.f0.f0_corr import extract_f0_hz
+         src_f0 = extract_f0_hz(src_wav_path)
+         timbre_ref_f0 = extract_f0_hz(timbre_ref_wav_path)

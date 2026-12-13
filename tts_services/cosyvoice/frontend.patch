@@ -1,0 +1,23 @@
+--- a/cosyvoice/cli/frontend.py
++++ b/cosyvoice/cli/frontend.py
+@@ -44,8 +44,7 @@
+         option.intra_op_num_threads = 1
+         self.campplus_session = onnxruntime.InferenceSession(campplus_model, sess_options=option, providers=["CPUExecutionProvider"])
+         self.speech_tokenizer_session = onnxruntime.InferenceSession(speech_tokenizer_model, sess_options=option,
+-                                                                     providers=["CUDAExecutionProvider" if torch.cuda.is_available() else
+-                                                                                "CPUExecutionProvider"])
++                                                                     providers=["CPUExecutionProvider"])
+         if os.path.exists(spk2info):
+             self.spk2info = torch.load(spk2info, map_location=self.device, weights_only=True)
+         else:
+--- a/cosyvoice/utils/file_utils.py
++++ b/cosyvoice/utils/file_utils.py
+@@ -44,5 +44,7 @@
+ def load_wav(wav, target_sr, min_sr=16000):
+-    speech, sample_rate = torchaudio.load(wav, backend='soundfile')
++    # Voice conversion service passes prevalidated mono tensors to avoid
++    # decoding the same WAV repeatedly and depending on TorchCodec.
++    speech, sample_rate = wav, 24000
+     speech = speech.mean(dim=0, keepdim=True)
+     if sample_rate != target_sr:
+         assert sample_rate >= min_sr, 'wav sample rate {} must be greater than {}'.format(sample_rate, target_sr)

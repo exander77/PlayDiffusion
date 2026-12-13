@@ -1,0 +1,30 @@
+FROM rocm/pytorch:rocm7.2.1_ubuntu24.04_py3.12_pytorch_release_2.9.1
+
+WORKDIR /opt/firered
+ENV HF_HOME=/app/.cache/huggingface
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git libsndfile1 && rm -rf /var/lib/apt/lists/*
+
+# Keep ROCm's torch wheels. The service receives WAVs and transcripts, so
+# TorchCodec, Faster Whisper and the optional remote text frontend are unused.
+COPY firered/requirements.txt /tmp/firered-requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip <<'SH'
+set -eu
+python -m pip list --format=freeze | grep -Ei '^(torch|torchaudio|torchvision|triton)==' > /tmp/amd-wheels.txt
+python -m pip install -c /tmp/amd-wheels.txt -r /tmp/firered-requirements.txt
+SH
+
+ARG FIRERED_REVISION=7a1f3a7282ff184cc1c7f070556baaf5f08b5216
+RUN git init -q && \
+    git fetch --depth 1 https://github.com/FireRedTeam/FireRedTTS3.git "$FIRERED_REVISION" && \
+    git checkout FETCH_HEAD -- LICENSE fireredtts3 && rm -rf .git
+
+# Use PyTorch attention in place of upstream's hard-coded FlashAttention 2.
+COPY firered/torch-backend.patch /tmp/torch-backend.patch
+RUN git apply /tmp/torch-backend.patch && \
+    python -c "import torch, torchaudio; from fireredtts3.core import FireRedTTS3; assert torch.version.hip"
+
+COPY firered/runtime.py service.py ./
+EXPOSE 7864
+CMD ["python", "-m", "uvicorn", "service:app", "--host", "127.0.0.1", "--port", "7864"]

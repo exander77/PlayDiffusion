@@ -1,0 +1,12 @@
+diff --git a/src/chatterbox/models/tokenizers/tokenizer.py b/src/chatterbox/models/tokenizers/tokenizer.py
+--- a/src/chatterbox/models/tokenizers/tokenizer.py
++++ b/src/chatterbox/models/tokenizers/tokenizer.py
+@@ -169,6 +169,4 @@ class ChineseCangjieConverter:
+         try:
+-            cangjie_file = hf_hub_download(
+-                repo_id=REPO_ID,
+-                filename="Cangjie5_TC.json",
+-                cache_dir=model_dir
++            cangjie_file = (
++                Path(model_dir) / "Cangjie5_TC.json"
+             )

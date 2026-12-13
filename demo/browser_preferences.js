@@ -1,6 +1,8 @@
 () => {
     const prefix = "playdiffusion.preferences.v1.";
-    const modes = ["inpaint", "tts", "rvc"];
+    const modes = ["inpaint", "tts", "voice-replace"];
+    let lastVoice;
+    let voiceRevision = 0;
     let lastEdit;
     let editRevision = 0;
 
@@ -25,8 +27,13 @@
         const value = read(field.name);
         if (typeof value !== typeof field.initial) return field.initial;
         if (field.choices && !field.choices.includes(value)) return field.initial;
-        if (typeof value === "number" && (!Number.isFinite(value) ||
-            value < field.minimum || value > field.maximum)) return field.initial;
+        if (typeof value === "number") {
+            if (!Number.isFinite(value) || value < field.minimum || value > field.maximum) return field.initial;
+            if (field.step) {
+                const steps = (value - field.minimum) / field.step;
+                if (Math.abs(steps - Math.round(steps)) > 1e-8) return field.initial;
+            }
+        }
         return value;
     }
 
@@ -38,7 +45,47 @@
 
     window.playDiffusionPreferences = {
         save, diagnostics,
-        editRevision(values) {
+        seedPreset(steps, similarity, intelligibility) {
+            // Updating a slider from a button skips its input event.
+            save("voice.steps", steps);
+            save("voice.similarity", similarity);
+            save("voice.intelligibility", intelligibility);
+            return [steps, similarity, intelligibility];
+        },
+        voiceRevision(values) {
+            const signature = JSON.stringify(values);
+            if (signature !== lastVoice) {
+                lastVoice = signature;
+                voiceRevision += 1;
+            }
+            return voiceRevision;
+        },
+        voiceRequest(args, count, extraCount = 0, includeDiagnostics = false, optionCount = 0) {
+            const form = args.slice(0, count);
+            const extras = args.slice(count + 5, count + 5 + extraCount);
+            const start = count + 5 + extraCount + Number(includeDiagnostics);
+            const options = args.slice(start, start + optionCount);
+            // The sentence index and preview flag live in server-side State.
+            const request = [...form, args[count], null, null, this.voiceRevision([...form, ...extras, ...options]), null, ...extras];
+            // Toggling capture must not discard a take the listener just approved.
+            if (includeDiagnostics) request.push(args[count + 5 + extraCount]);
+            return [...request, ...options];
+        },
+        editRevision(values, names = []) {
+            // Clicking Add transfers the current selection to the checked
+            // list. A Run already in flight still represents the same edit.
+            const first = names.indexOf("first_word");
+            const last = names.indexOf("last_word");
+            const added = names.indexOf("added_selections");
+            if (first >= 0 && last >= 0 && added >= 0) {
+                values = values.slice(0, names.length);
+                const ranges = new Set(values[added] || []);
+                if (values[first] != null) {
+                    ranges.add(values[first] + "|" + (values[last] ?? values[first]));
+                }
+                values[first] = values[last] = null;
+                values[added] = [...ranges].sort();
+            }
             const signature = JSON.stringify(values);
             if (signature !== lastEdit) {
                 lastEdit = signature;
@@ -46,22 +93,37 @@
             }
             return editRevision;
         },
-        renderRequest(args, renderInputCount) {
-            const values = args.slice(0, renderInputCount);
-            // The public callback takes revision and session state before the sync option.
-            const sync = args[renderInputCount + 2];
-            return [...values, this.editRevision([...values, sync]), null, sync];
+        renderRequest(args, names) {
+            const data = Object.fromEntries(names.map((name, i) => [name, args[i]]));
+            if ("revision" in data) {
+                const form = names.filter(name => name !== "revision" && name !== "edit_order");
+                data.revision = this.editRevision(form.map(name => data[name]), form);
+                data.edit_order = null;
+            }
+            // Gradio validates Number inputs even when the editor ignores them.
+            if (!data.use_manual_ratio || data.inpaint_backend === "f5-tts" || (data.local_edit && data.keep_video_sync)
+                    || (data.tts_backend && data.tts_backend !== "playdiffusion")) {
+                data.audio_token_syllable_ratio = null;
+            }
+            if (data.tts_backend && data.tts_backend !== "f5-tts") data.duration = null;
+            if (data.inpaint_backend === "playdiffusion" && !data.local_edit) data.reference_context = "both";
+            return names.map(name => data[name]);
         },
-        inpaintControls(model, local, current, firstWord) {
+        inpaintControls(model, local, current, firstWord, added, desired) {
             const f5 = model === "f5-tts";
             const enabled = f5 || local;
+            const selected = firstWord != null || added?.length > 0 || /(?:^|[^\\])(?:\\\\)*\[/.test(desired || "");
             const visibility = visible => ({__type__: "update", visible});
             return [visibility(!f5), visibility(f5), visibility(!f5), diagnostics(enabled, current),
-                    {__type__: "update", interactive: enabled || firstWord != null}, visibility(!f5 && local)];
+                    {__type__: "update", interactive: enabled || selected}, visibility(!f5 && local),
+                    visibility(enabled)];
         },
         restore(fields) {
-            const mode = read("mode");
+            const previousMode = read("mode");
+            const mode = previousMode === "rvc" ? "voice-replace" : previousMode;
             const values = fields.map(savedValue);
+            const voiceMode = fields.findIndex(field => field.name === "voice.mode");
+            if (previousMode === "rvc" && voiceMode >= 0) values[voiceMode] = "entire";
             const local = values[fields.findIndex(field => field.name === "local_edit")];
             const backend = values[fields.findIndex(field => field.name === "inpaint_backend")];
             const localControls = local || backend === "f5-tts";
@@ -71,6 +133,8 @@
             values[neighbors] = {__type__: "update", value: values[neighbors], interactive: localControls};
             const sync = fields.findIndex(field => field.name === "keep_video_sync");
             values[sync] = {__type__: "update", value: values[sync], visible: backend === "playdiffusion" && local};
+            const context = fields.findIndex(field => field.name === "reference_context");
+            values[context] = {__type__: "update", value: values[context], visible: localControls};
             return [{__type__: "update", selected: modes.includes(mode) ? mode : "inpaint"}, ...values];
         },
         saveMode() {

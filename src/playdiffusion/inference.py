@@ -1,5 +1,7 @@
 from dataclasses import dataclass
-from math import ceil, floor
+from functools import cached_property
+from math import ceil, floor, isfinite
+from os import PathLike
 from typing import Dict, List, Optional
 
 from playdiffusion.edit_spans import EditSpan, SelectedWordEdit, has_speech_gap, word_edits
@@ -7,6 +9,31 @@ from playdiffusion.models.model_manager import PlayDiffusionModelManager
 from playdiffusion.pydantic_models.models import InpaintInput, TTSInput, RVCInput
 from playdiffusion.utils.audio_utils import Timer, get_vocoder_embedding, load_audio
 from playdiffusion.utils.save_audio import make_16bit_pcm, vocoder_samples
+
+
+@dataclass(frozen=True)
+class _HubFile(PathLike):
+    """Resolve a preset file only when its model is first requested."""
+    repo_id: str
+    filename: str
+
+    @cached_property
+    def path(self):
+        from huggingface_hub import hf_hub_download
+
+        return hf_hub_download(repo_id=self.repo_id, filename=self.filename)
+
+    def __fspath__(self):
+        return self.path
+
+    def __str__(self):
+        return self.path
+
+
+def _has_valid_interval(word):
+    start, end = word.get("start"), word.get("end")
+    return (all(isinstance(t, (int, float)) and not isinstance(t, bool) and isfinite(t) for t in (start, end))
+            and 0 <= start < end)
 
 
 @dataclass
@@ -67,15 +94,12 @@ class InpainterChunk:
 
 class PlayDiffusion():
     def __init__(self, device: str = "cuda"):
-        import nltk
         import torch
 
         self.device = torch.device(device)
 
-        self.preset = self.load_preset()
+        self.preset = self.load_preset(lazy=True)
         self.mm = PlayDiffusionModelManager(self.preset, self.device)
-
-        nltk.download("averaged_perceptron_tagger_eng", quiet=True)
 
         self.frame_rate = 50
         # avg en speaker speaks 4 syllables/sec
@@ -101,34 +125,34 @@ class PlayDiffusion():
         kmeans_layer_path: str = "kmeans_10k.npy",
         voice_encoder_path: str = "voice_encoder_1992000.pt",
         inpainter_path: str = "last_250k_fixed.pkl",
+        *,
+        lazy: bool = False,
     ) -> dict:
-        from huggingface_hub import hf_hub_download
+        """Explicit calls still resolve the whole preset to local paths by default."""
+        def checkpoint(filename):
+            file = _HubFile(hf_repo_id, filename)
+            return file if lazy else file.path
 
-        vocoder_path = hf_hub_download(repo_id=hf_repo_id, filename=vocoder_path)
-        tokenizer_path = hf_hub_download(repo_id=hf_repo_id, filename=tokenizer_path)
-        speech_tokenizer_path = hf_hub_download(repo_id=hf_repo_id, filename=speech_tokenizer_path)
-        kmeans_layer_path = hf_hub_download(repo_id=hf_repo_id, filename=kmeans_layer_path)
-        voice_encoder_path = hf_hub_download(repo_id=hf_repo_id, filename=voice_encoder_path)
-        inpainter_path = hf_hub_download(repo_id=hf_repo_id, filename=inpainter_path)
+        kmeans = checkpoint(kmeans_layer_path)
 
         preset = dict(
             vocoder = dict(
-                checkpoint = vocoder_path,
-                kmeans_layer_checkpoint = kmeans_layer_path,
+                checkpoint = checkpoint(vocoder_path),
+                kmeans_layer_checkpoint = kmeans,
             ),
             tokenizer = dict(
-                vocab_file = tokenizer_path,
+                vocab_file = checkpoint(tokenizer_path),
             ),
             speech_tokenizer = dict(
-                checkpoint = speech_tokenizer_path,
-                kmeans_layer_checkpoint = kmeans_layer_path,
+                checkpoint = checkpoint(speech_tokenizer_path),
+                kmeans_layer_checkpoint = kmeans,
                 sample_rate = 16000,
             ),
             voice_encoder = dict(
-                checkpoint = voice_encoder_path,
+                checkpoint = checkpoint(voice_encoder_path),
             ),
             inpainter = dict(
-                checkpoint = inpainter_path,
+                checkpoint = checkpoint(inpainter_path),
             ),
         )
 
@@ -137,11 +161,18 @@ class PlayDiffusion():
     def handle_word_times(self, input_word_times, input_text: str):
         import jiwer
 
-        input_text = ''.join([c for c in input_text if c.isalnum() or c.isspace() or c == "'" or c == "-"])
-        print(f"Text for word times alignment: {input_text}")
+        from playdiffusion.local_inpaint import _word_key
+
+        def alignment_key(word):
+            # Keep one position for punctuation-only tokens so all indices
+            # still match the original text alignment used by the frame planner.
+            if word.strip().lower() == "<|unknown|>":
+                return "<|unknown|>"
+            return _word_key(word) or "<|punct|>"
 
         if not isinstance(input_word_times, list):
             raise ValueError("input_word_times must be a list")
+        timed = []
         for word in input_word_times:
             if not isinstance(word, dict):
                 raise ValueError("input_word_times must be a list of dictionaries")
@@ -149,41 +180,23 @@ class PlayDiffusion():
                 raise ValueError(
                     "input_word_times must contain a 'word' key with string value"
                 )
-        word_times = [
-            {
-                "word": word["word"].lower(),
-                "start": word.get("start"),
-                "end": word.get("end"),
-            }
-            for word in input_word_times
-        ]
+            entry = {"word": alignment_key(word["word"])}
+            if _has_valid_interval(word):
+                entry.update(start=word["start"], end=word["end"])
+            timed.append(entry)
 
-        # if the aligner missed words, add them to the word_times list
-        timed_words = [entry["word"].lower() for entry in word_times]
-        word_times_align = jiwer.process_words(
-            input_text.lower(), " ".join(timed_words)
-        )
-        last_hyp_index = 0
-        word_times_mod = []
-        for chunk in word_times_align.alignments[0]:
-            if chunk.type != "equal":
-                for i in range(last_hyp_index, chunk.hyp_start_idx):
-                    word = word_times[i]
-                    word_times_mod.append(word)
-                for i in range(chunk.ref_start_idx, chunk.ref_end_idx):
-                    word = word_times_align.references[0][i]
-                    word_times_mod.append({"word": word})
-                last_hyp_index = chunk.hyp_end_idx
-        for i in range(last_hyp_index, len(word_times)):
-            word_times_mod.append(word_times[i])
-
-        print("Word times (added missing words):")
-        for i, word in enumerate(word_times_mod):
-            print(f"    {i}: {word}")
-
-        assert len(word_times_mod) == len(word_times_align.references[0])
-
-        return word_times_mod
+        words = [alignment_key(word) for word in input_text.split()]
+        timed_words = [entry["word"] for entry in timed]
+        if words == timed_words:
+            return timed
+        # Leave missing or mismatched words untimed for the buffered planner.
+        aligned = [{"word": word} for word in words]
+        if words and timed_words:
+            alignment = jiwer.process_words(" ".join(words), " ".join(timed_words))
+            for chunk in alignment.alignments[0]:
+                if chunk.type == "equal":
+                    aligned[chunk.ref_start_idx:chunk.ref_end_idx] = timed[chunk.hyp_start_idx:chunk.hyp_end_idx]
+        return aligned
 
     def calculate_audio_token_syllable_ratio(self, word_times: List[Dict]):
         import syllables
@@ -191,12 +204,8 @@ class PlayDiffusion():
         speech_time = 0.0
         last_word_end = -self.break_spacing_time
         words_with_times = []
-        for i, word in enumerate(word_times):
-            if (
-                word["word"] == "<|unknown|>"
-                or word.get("start") is None
-                or word.get("end") is None
-            ):
+        for word in word_times:
+            if word["word"] in ("<|unknown|>", "<|punct|>") or not _has_valid_interval(word):
                 continue
             words_with_times.append(word["word"])
             if word["start"] - last_word_end < self.break_spacing_time:
@@ -205,6 +214,9 @@ class PlayDiffusion():
                 speech_time += word["end"] - word["start"] + self.break_spacing_time
             last_word_end = word["end"]
         print(f"Speech time: {speech_time}")
+        # The estimator assigns one syllable even to an empty string.
+        if not words_with_times or speech_time <= 0:
+            return self.default_audio_token_syllable_ratio
         n_syllables = syllables.estimate(" ".join(words_with_times))
         print(f"Number of syllables: {n_syllables}")
         if n_syllables == 0:
@@ -581,7 +593,7 @@ class PlayDiffusion():
                                      "Include a neighboring word or turn off Keep video sync.")
             else:
                 n_syllables = syllables.estimate(" ".join(hyp_text))
-                n_frames = int(n_syllables * audio_token_syllable_ratio)
+                n_frames = max(1, int(n_syllables * audio_token_syllable_ratio))
             print(f"N frames: {n_frames}")
 
             if keep_video_sync and n_frames > self.max_audio_frames:
@@ -628,7 +640,7 @@ class PlayDiffusion():
                         sub_buf_start_frame = None
                         sub_buf_end_frame = None
                     n_syllables = syllables.estimate(hyp_text)
-                    n_frames = int(n_syllables * audio_token_syllable_ratio)
+                    n_frames = max(1, int(n_syllables * audio_token_syllable_ratio))
                     sub_text_to_submit = " ".join(sub_words[i])
                     sub_text_tokens = self.mm.tokenizer.encode_normalized_to_tensor(
                         sub_text_to_submit
@@ -792,6 +804,8 @@ class PlayDiffusion():
     def _render_inpaint(self, input, **options):
         if input.keep_video_sync and not input.local_edit:
             raise ValueError("Keep video sync requires local editing. Enable 'Edit only near changed words'.")
+        if input.reference_context != "both" and not input.local_edit:
+            raise ValueError("One-sided speaker context requires local editing. Enable 'Edit only near changed words'.")
         if input.inpaint_backend == "f5-tts":
             from playdiffusion.local_inpaint import inpaint_local
 
@@ -800,7 +814,7 @@ class PlayDiffusion():
             from playdiffusion.local_inpaint import inpaint_local
 
             return inpaint_local(self, input, **options)
-        if input.regenerate_word_range is not None:
+        if input.has_word_selection:
             return self._inpaint_full(input, preserve_neighbor_words=input.preserve_neighbor_words, **options)
         return self._inpaint_full(input, **options)
 
@@ -816,19 +830,17 @@ class PlayDiffusion():
         print(f"Input: {input}")
 
         # normalize the input text
-        input_text = unidecode(input.input_text)
-        output_text = unidecode(input.output_text)
-        if input.regenerate_word_range is not None:
-            input_text, output_text = " ".join(input_text.split()), " ".join(output_text.split())
-            if not input_text:
-                raise ValueError("Select an ASR word from a nonempty transcript.")
+        input_text = " ".join(unidecode(input.input_text).split())
+        output_text = " ".join(unidecode(input.output_text).split())
+        if input.has_word_selection and not input_text:
+            raise ValueError("Select an ASR word from a nonempty transcript.")
         print(f"Inpainter input text: {input_text}")
         print(f"Inpainter output text: {output_text}")
         self.timer("Normalize text")
 
         # determine differences between input and output text
         text_align = jiwer.process_words(input_text, output_text)
-        if input.regenerate_word_range is not None or planned_edits is not None:
+        if input.has_word_selection or planned_edits is not None:
             import soundfile as sf
             from playdiffusion.local_inpaint import _aligned_times
             from playdiffusion.utils.get_resource import get_resource

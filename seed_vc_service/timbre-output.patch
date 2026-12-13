@@ -1,0 +1,9 @@
+diff --git a/modules/v2/vc_wrapper.py b/modules/v2/vc_wrapper.py
+--- a/modules/v2/vc_wrapper.py
++++ b/modules/v2/vc_wrapper.py
+@@ -663,2 +663,5 @@ class VoiceConversionWrapper(torch.nn.Module):
+                 if should_break:
+                     break
++
++        if not stream_output:
++            yield None, (self.sr, full_audio)

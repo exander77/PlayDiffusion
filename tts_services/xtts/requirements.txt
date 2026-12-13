@@ -1,0 +1,10 @@
+coqui-tts[ja,zh]==0.28.0
+fastapi==0.115.12
+huggingface-hub==0.36.0
+numpy==1.26.4
+python-multipart==0.0.20
+soundfile==0.13.1
+spacy[ja]==3.8.7
+torchcodec==0.9.0
+transformers==4.57.3
+uvicorn==0.34.3

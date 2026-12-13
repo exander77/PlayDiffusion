@@ -1,0 +1,11 @@
+einops==0.8.1
+fastapi==0.115.12
+huggingface-hub==1.3.2
+json5==0.13.0
+jsonargparse[signatures]==4.45.0
+julius==0.2.7
+python-multipart==0.0.20
+ruamel.yaml==0.19.1
+safetensors==0.7.0
+soundfile==0.13.1
+uvicorn==0.34.3

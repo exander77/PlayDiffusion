@@ -1,3 +1,11 @@
+x-tts-service: &tts-service
+  network_mode: host
+  devices:
+    - /dev/kfd:/dev/kfd
+    - /dev/dri:/dev/dri
+  volumes:
+    - "./cache/huggingface:/app/.cache/huggingface"
+
 services:
   playdiffusion:
     build:
@@ -15,10 +23,145 @@ services:
       GRADIO_SHARE: "False"
       PLAYDIFFUSION_ASR_CACHE_DIR: "/app/.cache/asr"
       PLAYDIFFUSION_DIAGNOSTICS_DIR: "/app/diagnostics"
+      PLAYDIFFUSION_SEED_VC_URL: "${PLAYDIFFUSION_SEED_VC_URL:-http://127.0.0.1:7861}"
+      PLAYDIFFUSION_CHATTERBOX_URL: "${PLAYDIFFUSION_CHATTERBOX_URL:-http://127.0.0.1:7862}"
+      PLAYDIFFUSION_COSYVOICE_URL: "${PLAYDIFFUSION_COSYVOICE_URL:-http://127.0.0.1:7868}"
+      PLAYDIFFUSION_MIOCODEC_URL: "${PLAYDIFFUSION_MIOCODEC_URL:-http://127.0.0.1:7869}"
+      PLAYDIFFUSION_VEVO2_URL: "${PLAYDIFFUSION_VEVO2_URL:-http://127.0.0.1:7870}"
+      PLAYDIFFUSION_HUMANENESS_URL: "${PLAYDIFFUSION_HUMANENESS_URL:-http://127.0.0.1:7871}"
+      PLAYDIFFUSION_COSYVOICE_TTS_URL: "${PLAYDIFFUSION_COSYVOICE_TTS_URL:-http://127.0.0.1:7872}"
+      PLAYDIFFUSION_COSYVOICE_RL_URL: "${PLAYDIFFUSION_COSYVOICE_RL_URL:-http://127.0.0.1:7873}"
+      PLAYDIFFUSION_QWEN_TTS_URL: "${PLAYDIFFUSION_QWEN_TTS_URL:-http://127.0.0.1:7863}"
+      PLAYDIFFUSION_FIRERED_URL: "${PLAYDIFFUSION_FIRERED_URL:-http://127.0.0.1:7864}"
+      PLAYDIFFUSION_CHATTERBOX_TTS_URL: "${PLAYDIFFUSION_CHATTERBOX_TTS_URL:-http://127.0.0.1:7865}"
+      PLAYDIFFUSION_XTTS_URL: "${PLAYDIFFUSION_XTTS_URL:-http://127.0.0.1:7866}"
+      PLAYDIFFUSION_CHATTERBOX_MTL_URL: "${PLAYDIFFUSION_CHATTERBOX_MTL_URL:-http://127.0.0.1:7867}"
     stdin_open: true
     tty: true
     volumes:
       - "./cache/huggingface:/app/.cache/huggingface"
       - "./cache/asr:/app/.cache/asr"
       - "./diagnostics:/app/diagnostics"
-      - "./cache/whisper:${HOME}/.cache/whisper"
+      - "./cache/whisper:/root/.cache/whisper"
+
+  seed-vc:
+    profiles: ["seed-vc", "voices"]
+    build:
+      context: ./seed_vc_service
+    image: playdiffusion-seed-vc:local
+    network_mode: host
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    volumes:
+      - "./cache/huggingface:/app/.cache/huggingface"
+
+  chatterbox:
+    profiles: ["chatterbox", "voices"]
+    build:
+      context: ./chatterbox_service
+    image: playdiffusion-chatterbox:local
+    network_mode: host
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    volumes:
+      - "./cache/huggingface:/app/.cache/huggingface"
+
+  cosyvoice:
+    <<: *tts-service
+    profiles: ["voices", "cosyvoice"]
+    build:
+      context: ./vc_services
+      dockerfile: cosyvoice/Dockerfile
+    image: playdiffusion-cosyvoice:local
+
+  humaneness:
+    <<: *tts-service
+    profiles: ["voices", "humaneness"]
+    build:
+      context: .
+      dockerfile: vc_services/humaneness/Dockerfile
+    image: playdiffusion-humaneness:local
+
+  miocodec:
+    <<: *tts-service
+    profiles: ["voices", "miocodec"]
+    build:
+      context: ./vc_services
+      dockerfile: miocodec/Dockerfile
+    image: playdiffusion-miocodec:local
+
+  vevo2:
+    <<: *tts-service
+    profiles: ["voices", "vevo2"]
+    build:
+      context: ./vc_services
+      dockerfile: vevo2/Dockerfile
+    image: playdiffusion-vevo2:local
+    volumes:
+      - "./cache/huggingface:/app/.cache/huggingface"
+      - "./cache/whisper:/root/.cache/whisper"
+
+  cosyvoice-tts:
+    <<: *tts-service
+    profiles: ["tts", "cosyvoice-tts"]
+    build:
+      context: ./tts_services
+      dockerfile: cosyvoice/Dockerfile
+    image: playdiffusion-cosyvoice-tts:local
+    environment:
+      COSYVOICE_TTS_VARIANT: base
+
+  cosyvoice-rl:
+    <<: *tts-service
+    profiles: ["tts", "cosyvoice-rl"]
+    build:
+      context: ./tts_services
+      dockerfile: cosyvoice/Dockerfile
+    image: playdiffusion-cosyvoice-rl:local
+    environment:
+      COSYVOICE_TTS_VARIANT: rl
+      COSYVOICE_TTS_PORT: "7873"
+
+  qwen-tts:
+    <<: *tts-service
+    profiles: ["tts", "qwen-tts"]
+    build:
+      context: ./tts_services
+      dockerfile: qwen/Dockerfile
+    image: playdiffusion-qwen-tts:local
+
+  firered:
+    <<: *tts-service
+    profiles: ["tts", "firered"]
+    build:
+      context: ./tts_services
+      dockerfile: firered/Dockerfile
+    image: playdiffusion-firered:local
+
+  chatterbox-tts:
+    <<: *tts-service
+    profiles: ["tts", "chatterbox-tts"]
+    build:
+      context: ./tts_services
+      dockerfile: turbo/Dockerfile
+    image: playdiffusion-chatterbox-tts:local
+
+  xtts:
+    <<: *tts-service
+    profiles: ["tts", "xtts"]
+    build:
+      context: ./tts_services
+      dockerfile: xtts/Dockerfile
+    image: playdiffusion-xtts:local
+    environment:
+      COQUI_TOS_AGREED: "${COQUI_TOS_AGREED:-0}"
+
+  chatterbox-mtl:
+    <<: *tts-service
+    profiles: ["tts", "chatterbox-mtl"]
+    build:
+      context: ./tts_services
+      dockerfile: multilingual/Dockerfile
+    image: playdiffusion-chatterbox-mtl:local

@@ -68,10 +68,10 @@ def _recovery_speech_intervals(audio):
     return [(span["start"] / rate, span["end"] / rate) for span in speech]
 
 
-def transcribe_local(whisper_client, audio_path, model_name):
+def transcribe_local(whisper_client, audio_path, model_name, *, language="en"):
     audio = whisper_client.load_audio(audio_path)
     model = whisper_client.load_model(model_name)
-    first = _transcript(whisper_client.transcribe(model, audio, language="en"))
+    first = _transcript(whisper_client.transcribe(model, audio, language=language))
     if not has_repetition_loop(*first):
         return first
 
@@ -88,7 +88,7 @@ def transcribe_local(whisper_client, audio_path, model_name):
         # Decode the original recording again so later speech and its timestamps
         # can be recovered even when the first pass drifted for many windows.
         retry = _transcript(whisper_client.transcribe(
-            model, audio, language="en", condition_on_previous_text=False,
+            model, audio, language=language, condition_on_previous_text=False,
             temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0), **options,
         ))
         if retry[0].strip() and retry[1] and not has_repetition_loop(*retry):

@@ -12,21 +12,16 @@ def get_voice_embeddings(
     mm: PlayDiffusionModelManager,
     voice_resource: VoiceResource,
 ):
-    cuda_stream = torch.cuda.Stream()
-    with torch.cuda.stream(cuda_stream):
-        voice_audio_ar = voice_resource.get_audio(sample_rate=mm.voice_encoder.mel_sample_rate)
-        cuda_stream.wait_stream(torch.cuda.current_stream())
-        voice_emb  = mm.voice_encoder.get_voice_embedding(voice_audio_ar)
-
-        if voice_emb.isnan().any():
-            raise ValueError("NaN in voice_emb")
-
-        vt = mm.vocoder.cond_emb_type
-        assert vt == "ar_emb_no_gain"
-        result = (voice_emb, voice_emb.to(mm.vocoder.dtype))
-        torch.cuda.current_stream().wait_stream(cuda_stream)
-
-    return result
+    # Load and use the encoder on the caller's stream. The vocoder consumes
+    # its result on that same stream, including on the first lazy load.
+    encoder = mm.voice_encoder
+    audio = voice_resource.get_audio(sample_rate=encoder.mel_sample_rate)
+    voice_emb = encoder.get_voice_embedding(audio)
+    if not torch.isfinite(voice_emb).all():
+        raise ValueError("Non-finite voice embedding")
+    vocoder = mm.vocoder
+    assert vocoder.cond_emb_type == "ar_emb_no_gain"
+    return voice_emb, voice_emb.to(vocoder.dtype)
 
 @torch.no_grad()
 def get_voice_embedding(
@@ -58,19 +53,6 @@ def get_voice_embedding(
     if isinstance(audio, list):
         audio = torch.cat(audio, dim=1)
 
-    clip_size = int(mel_sample_rate * clip_duration)
-    voice_encoder = voice_encoder
-    if audio.shape[-1] > clip_size:
-        # Split long audio into several clips.
-        chunk_num = audio.shape[-1] // clip_size
-        audio = torch.nn.utils.rnn.pad_sequence(
-            [audio[:, i * clip_size: (i + 1) * clip_size] for i in range(chunk_num)],
-            batch_first=True,
-            padding_value=0)
-    elif audio.shape[-1] < clip_size:
-        # pad to 30s if necessary.
-        audio = F.pad(audio, (0, clip_size - audio.shape[-1]))
-
     # make sure audio is floating point
     assert torch.is_floating_point(audio), f"Audio must be floating point, got {audio.dtype}"
 
@@ -80,22 +62,30 @@ def get_voice_embedding(
     if audio.shape[1] != 1:
         audio = audio.mean(1, keepdim=True)
 
+    clip_size = int(mel_sample_rate * clip_duration)
+    if clip_size < 1:
+        raise ValueError("A voice-embedding clip must contain at least one sample")
+    padding = (-audio.shape[-1]) % clip_size
+    if padding:
+        audio = F.pad(audio, (0, padding))
+    audio = audio.reshape(-1, 1, clip_size)
     audio = audio.to(voice_encoder.dtype).to(voice_encoder.device)
 
     embs = []
-    for i in range(audio.shape[0]):
-        if torch.max(torch.abs(audio[i])) == 0:
+    for i, clip in enumerate(audio):
+        peak = clip.abs().max()
+        if peak == 0:
             print(f"Zero audio in chunk {i}. Skipping.")
             continue
 
         if normalize_audio:
-            audio[i] = audio[i] / torch.max(torch.abs(audio[i]))
+            clip = clip / peak
 
-        if audio[i].isnan().any():
+        if clip.isnan().any():
             print(f"NaN in audio in chunk {i}. Skipping.")
             continue
 
-        mel_spectogram = mel.encode(audio[i])
+        mel_spectogram = mel.encode(clip)
 
         emb = voice_encoder(mel_spectogram)
         if emb.isnan().any():

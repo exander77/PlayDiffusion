@@ -1,30 +1,58 @@
+import os
+from threading import Lock
+
+
 class PlayDiffusionModelManager:
     def __init__(self, preset: dict, device):
-        import torch
-        from torch import nn
-        from playdiffusion.models.vocoder.ldm_bigvgan import BigVGAN
-
         self.preset = preset
         self.voice_encoder_kwargs = preset["voice_encoder"]
         self.vocoder_kwargs = preset["vocoder"]
         self.tokenizer_kwargs = preset["tokenizer"]
-        self.speech_tokenizer_kwargs = preset["speech_tokenizer"]
+        self.speech_tokenizer_kwargs = preset["speech_tokenizer"].copy()
         self.inpainter_kwargs = preset["inpainter"]
         self.device = device
 
         self.speech_tokenizer_sample_rate = self.speech_tokenizer_kwargs.pop("sample_rate")
-        self.tokenizer, self.speech_tokenizer = (
-            self.load_tokenizers(
-                tokenizer_config=self.tokenizer_kwargs,
-                speech_tokenizer_config=self.speech_tokenizer_kwargs,
-            )
-        )
+        self._models = {}
+        self._load_lock = Lock()
 
-        self.voice_encoder = self.load_voice_encoder(self.voice_encoder_kwargs)
+    def _model(self, name, loader, config):
+        if name in self._models:
+            return self._models[name]
 
-        self.vocoder: BigVGAN = self.load_vocoder(self.vocoder_kwargs)
+        import torch
 
-        self.inpainter = self.load_inpainter(self.inpainter_kwargs)
+        # Several Gradio panels can share a manager. Only publish a successful
+        # load, after any work on the requesting thread's stream has finished.
+        with self._load_lock:
+            if name not in self._models:
+                options = {k: os.fspath(v) if isinstance(v, os.PathLike) else v for k, v in config.items()}
+                with torch.inference_mode(False):
+                    model = loader(options)
+                if torch.device(self.device).type == "cuda" and torch.cuda.is_initialized():
+                    torch.cuda.current_stream(self.device).synchronize()
+                self._models[name] = model
+            return self._models[name]
+
+    @property
+    def tokenizer(self):
+        return self._model("tokenizer", self.load_tokenizer, self.tokenizer_kwargs)
+
+    @property
+    def speech_tokenizer(self):
+        return self._model("speech_tokenizer", self.load_speech_tokenizer, self.speech_tokenizer_kwargs)
+
+    @property
+    def voice_encoder(self):
+        return self._model("voice_encoder", self.load_voice_encoder, self.voice_encoder_kwargs)
+
+    @property
+    def vocoder(self):
+        return self._model("vocoder", self.load_vocoder, self.vocoder_kwargs)
+
+    @property
+    def inpainter(self):
+        return self._model("inpainter", self.load_inpainter, self.inpainter_kwargs)
 
     def load_vocoder(self, config: dict):
         from playdiffusion.models.vocoder.ldm_bigvgan import load_ldm_bigvgan
@@ -41,20 +69,19 @@ class PlayDiffusionModelManager:
         tokenizer_config: dict,
         speech_tokenizer_config: dict,
     ):
-        from playdiffusion.models.speech_tokenizer.speech_tokenizer import SpeechTokenizer
+        return self.load_tokenizer(tokenizer_config), self.load_speech_tokenizer(speech_tokenizer_config)
+
+    def load_tokenizer(self, config: dict):
         from playdiffusion.models.tokenizer.pp_tokenizer import PPTokenizer
 
         print("Loading tokenizer")
-        tokenizer = PPTokenizer(
-            **tokenizer_config, device=self.device,
-        )
+        return PPTokenizer(**config, device=self.device)
+
+    def load_speech_tokenizer(self, config: dict):
+        from playdiffusion.models.speech_tokenizer.speech_tokenizer import SpeechTokenizer
 
         print("Loading speech tokenizer")
-        speech_tokenizer = SpeechTokenizer(
-            **speech_tokenizer_config, device=self.device
-        )
-
-        return tokenizer, speech_tokenizer
+        return SpeechTokenizer(**config, device=self.device)
 
     def load_voice_encoder(self, config: dict):
         from playdiffusion.models.ar.conditioning_encoder import ConditioningEncoder

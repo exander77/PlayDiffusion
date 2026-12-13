@@ -14,18 +14,132 @@ function loadPreferences() {
     return window.playDiffusionPreferences;
 }
 
-test("change and Run events agree on the revision for each sync setting", () => {
+test("change and Run events agree on revisions when sync or speaker context changes", () => {
     const prefs = loadPreferences();
     const first = ["word", {path: "/clip.wav"}, "abc:0"];
     const second = ["word", {path: "/clip.wav"}, "abc:1"];
-    const revision = prefs.editRevision([...first, true]);
+    const names = ["text", "audio", "first_word", "revision", "edit_order", "keep_video_sync", "reference_context"];
+    const revision = prefs.editRevision([...first, true, "both"]);
     const oldState = {latest: 0};
-    for (const [settings, sync, expected] of [[first, true, revision], [first, false, revision + 1],
-                                              [second, false, revision + 2], [first, true, revision + 3]]) {
-        assert.equal(prefs.editRevision([...settings, sync]), expected);
-        const args = [...structuredClone(settings), 0, oldState, sync, "old output"];
-        assert.deepEqual([...prefs.renderRequest(args, settings.length)], [...settings, expected, null, sync]);
+    for (const [offset, [settings, sync, context]] of [
+        [first, true, "both"], [first, true, "after"], [first, false, "after"], [second, false, "before"],
+    ].entries()) {
+        const expected = revision + offset;
+        assert.equal(prefs.editRevision([...settings, sync, context]), expected);
+        const args = [...structuredClone(settings), 0, oldState, sync, context, "old output"];
+        assert.deepEqual([...prefs.renderRequest(args, names)], [...settings, expected, null, sync, context]);
     }
+});
+
+test("voice requests keep their own revision and use server-side sentence state", () => {
+    const prefs = loadPreferences();
+    const form = [{path: "/scene.wav"}, ["one", "three"], "seed-vc"];
+    prefs.save("mode", "rvc");
+    assert.equal(prefs.restore(fields)[0].selected, "voice-replace");
+    const voice = {name: "voice.mode", initial: "sentences", choices: ["entire", "sentences", "range"]};
+    assert.equal(prefs.restore([...fields, voice]).at(-1), "entire");
+    prefs.save("mode", "voice-replace");
+    assert.equal(prefs.restore(fields)[0].selected, "voice-replace");
+    assert.equal(prefs.restore([...fields, voice]).at(-1), "sentences");
+    assert.equal(prefs.voiceRevision(form), 1);
+    for (const audition of ["one", "three"]) {
+        const args = [...form, audition, {}, true, 0, {latest: 0}, "old audio"];
+        assert.deepEqual([...prefs.voiceRequest(args, form.length)], [...form, audition, null, null, 1, null]);
+    }
+    assert.equal(prefs.voiceRevision([form[0], ["one"], "seed-vc"]), 2);
+    assert.equal(prefs.editRevision(form), 1);
+    assert.equal(prefs.voiceRevision(form), 3);
+});
+
+test("reassigning a voice invalidates previews even when the same lines are checked", () => {
+    const prefs = loadPreferences();
+    const form = [{path: "/scene.wav"}, ["one", "three"], "seed-vc"];
+    for (const [i, version] of ["assignment-a", "assignment-b"].entries()) {
+        const args = [...form, "three", null, true, 0, null, version, "old output"];
+        assert.deepEqual([...prefs.voiceRequest(args, form.length, 1)],
+            [...form, "three", null, null, i + 1, null, version]);
+        assert.equal(prefs.voiceRevision([...form, version]), i + 1);
+    }
+});
+
+test("reference sentence boundaries are part of the voice request and preview revision", () => {
+    const prefs = loadPreferences();
+    const form = ["sentences", "chatterbox", ["one", "three"]];
+    for (const [i, last] of [null, "two", "three"].entries()) {
+        const extra = ["assignment-a", "one", last];
+        const args = [...form, "three", null, true, 0, null, ...extra, "old output"];
+        assert.deepEqual([...prefs.voiceRequest(args, form.length, extra.length)],
+            [...form, "three", null, null, i + 1, null, ...extra]);
+        assert.equal(prefs.voiceRevision([...form, ...extra]), i + 1);
+    }
+});
+
+test("conversion diagnostics persist independently and toggling them keeps the preview", () => {
+    const prefs = loadPreferences();
+    const form = ["sentences", "seed-vc"];
+    const extra = ["assignment-a", "one", null, true];
+    const field = {name: "voice.diagnostics", initial: false};
+    assert.equal(prefs.restore([...fields, field]).at(-1), false);
+    for (const enabled of [true, false]) {
+        prefs.save(field.name, enabled);
+        assert.equal(prefs.restore([...fields, field]).at(-1), enabled);
+        const args = [...form, "three", null, true, 0, null, ...extra, enabled, "old output"];
+        assert.deepEqual([...prefs.voiceRequest(args, form.length, extra.length, true)],
+            [...form, "three", null, null, 1, null, ...extra, enabled]);
+    }
+    // Unlike diagnostic capture, changing reference cleanup affects the voice.
+    extra[3] = false;
+    const request = [...form, "three", null, true, 0, null, ...extra, true, "old output"];
+    assert.deepEqual([...prefs.voiceRequest(request, form.length, extra.length, true)],
+        [...form, "three", null, null, 2, null, ...extra, true]);
+});
+
+test("Seed presets replace all remembered sliders and invalidate takes when changed", () => {
+    const prefs = loadPreferences();
+    const fields = ["steps", "similarity", "intelligibility"].map((key, index) => ({
+        name: "voice." + key, initial: index ? .7 : 100, minimum: 0, maximum: index ? 1 : 100,
+    }));
+    prefs.voiceRevision([100, .7, .7]);
+    for (const [strength, revision] of [[0, 2], [0, 2], [.7, 3]]) {
+        const values = prefs.seedPreset(30, strength, 0);
+        assert.deepEqual([...values], [30, strength, 0]);
+        assert.deepEqual([...prefs.restore(fields)].slice(1), [...values]);
+        assert.equal(prefs.voiceRevision(values), revision);
+    }
+});
+
+test("Seed guidance invalidates existing takes and follows the capture toggle in requests", () => {
+    const prefs = loadPreferences();
+    const form = ["sentences", "seed-vc"];
+    const extra = ["assignment-a", "one", null, true];
+    for (const [i, options] of [[0, "auto"], [.7, "auto"], [.7, "close"]].entries()) {
+        const args = [...form, "three", null, true, 0, null, ...extra, true, ...options, "old output"];
+        assert.deepEqual([...prefs.voiceRequest(args, form.length, extra.length, true, options.length)],
+            [...form, "three", null, null, i + 1, null, ...extra, true, ...options]);
+        assert.equal(prefs.voiceRevision([...form, ...extra, ...options]), i + 1);
+    }
+});
+
+test("hidden speech controls never submit a duration or sampling ratio for another model", () => {
+    const prefs = loadPreferences();
+    const names = ["tts_backend", "duration", "use_manual_ratio", "audio_token_syllable_ratio"];
+    const request = model => [...prefs.renderRequest([model, 1.5, true, 12], names)];
+    assert.deepEqual(request("playdiffusion"), ["playdiffusion", null, true, 12]);
+    assert.deepEqual(request("f5-tts"), ["f5-tts", 1.5, true, null]);
+    assert.deepEqual(request("firered"), ["firered", null, true, null]);
+});
+
+test("the browser submits the manual ratio only when the selected renderer uses it", () => {
+    const prefs = loadPreferences();
+    const names = ["use_manual_ratio", "audio_token_syllable_ratio", "inpaint_backend", "local_edit", "keep_video_sync"];
+    const ratio = values => prefs.renderRequest(values, names)[1];
+    assert.equal(ratio([true, 26, "playdiffusion", false, true]), 26);
+    assert.equal(ratio([false, 26, "playdiffusion", true, false]), null);
+    assert.equal(ratio([true, 26, "playdiffusion", true, true]), null);
+    assert.equal(ratio([true, 26, "f5-tts", true, false]), null);
+    const tts = ["use_manual_ratio", "audio_token_syllable_ratio"];
+    assert.equal(prefs.renderRequest([false, 26, "previous output"], tts)[1], null);
+    assert.equal(prefs.renderRequest([true, 15, "previous output"], tts)[1], 15);
 });
 
 test("full-recording PlayDiffusion enables neighbor preservation for a selected word or phrase", () => {
@@ -40,25 +154,100 @@ test("full-recording PlayDiffusion enables neighbor preservation for a selected 
     }
 });
 
+test("full-recording controls follow checked and inline selections, excluding literal brackets", () => {
+    const prefs = loadPreferences();
+    const enabled = (added, text) => prefs.inpaintControls("playdiffusion", false, false, null, added, text)[4].interactive;
+    assert.equal(enabled(["abc:1|abc:4"], ""), true);
+    assert.equal(enabled([], "one [two three]"), true);
+    assert.equal(enabled([], "\\[Music\\] and [two]"), true);
+    assert.equal(enabled([], "\\[Music\\]"), false);
+    assert.equal(enabled([], ""), false);
+});
+
+test("changing only the checked selections invalidates the render revision", () => {
+    const prefs = loadPreferences();
+    const names = ["text", "revision", "edit_order", "added_selections"];
+    const checked = ["abc:1|abc:4"];
+    for (const [index, added] of [[], checked, [], checked].entries()) {
+        const request = prefs.renderRequest(["[first]", 0, null, added], names);
+        assert.equal(request[1], index + 1);
+        assert.equal(request[1], prefs.editRevision(["[first]", [...added]]));
+        assert.deepEqual(request[3], added);
+    }
+});
+
+test("moving pending words to the checked list keeps an immediate Run current", () => {
+    const prefs = loadPreferences();
+    const names = ["text", "first_word", "last_word", "added_selections"];
+    const pending = ["[one]", "k:3", "k:4", ["k:0|k:0"]];
+    const saved = ["[one]", null, null, ["k:0|k:0", "k:3|k:4"]];
+    const request = values => prefs.renderRequest([...values, 0, null], [...names, "revision", "edit_order"]);
+    assert.equal(prefs.editRevision([...pending, 0], names), 1);
+    assert.equal(request(pending).at(-2), 1);
+    assert.equal(prefs.editRevision([...saved, 1], names), 1);
+    assert.equal(request(saved).at(-2), 1);
+    assert.equal(request(["[one]", "k:0", null, saved[3]]).at(-2), 1);
+    assert.equal(request(["[one]", null, null, ["k:3|k:4"]]).at(-2), 2);
+    assert.equal(request(["one", null, null, ["k:3|k:4"]]).at(-2), 3);
+});
+
 const fields = [
     {name: "inpaint_backend", initial: "playdiffusion", choices: ["playdiffusion", "f5-tts"]},
     {name: "local_edit", initial: true}, {name: "preserve_neighbor_words", initial: true},
     {name: "audio_diagnostics", initial: false}, {name: "f5.steps", initial: 32, minimum: 1, maximum: 100},
     {name: "keep_video_sync", initial: true},
+    {name: "reference_context", initial: "both", choices: ["both", "before", "after"]},
 ];
 
 test("video sync defaults on and restores the user's choice only in local PlayDiffusion", () => {
     const prefs = loadPreferences();
-    assert.equal(prefs.restore(fields).at(-1).value, true);
+    assert.equal(prefs.restore(fields).at(-2).value, true);
     prefs.save("keep_video_sync", false);
     for (const [backend, local, visible] of [["f5-tts", true, false], ["playdiffusion", false, false],
                                              ["playdiffusion", true, true]]) {
         prefs.save("inpaint_backend", backend);
         prefs.save("local_edit", local);
-        const sync = prefs.restore(fields).at(-1);
+        const sync = prefs.restore(fields).at(-2);
         assert.equal(sync.value, false);
         assert.equal(sync.visible, visible);
+        assert.equal(prefs.inpaintControls(backend, local, false).at(-2).visible, visible);
+    }
+});
+
+test("speaker context is restored for both local editors", () => {
+    const prefs = loadPreferences();
+    const names = ["inpaint_backend", "local_edit", "reference_context"];
+    assert.equal(prefs.renderRequest(["playdiffusion", false, "after"], names)[2], "both");
+    assert.equal(prefs.renderRequest(["f5-tts", false, "after"], names)[2], "after");
+    assert.equal(prefs.restore(fields).at(-1).value, "both");
+    prefs.save("reference_context", "unknown");
+    assert.equal(prefs.restore(fields).at(-1).value, "both");
+    prefs.save("reference_context", "after");
+    for (const [backend, local, visible] of [["f5-tts", false, true], ["playdiffusion", false, false],
+                                             ["playdiffusion", true, true]]) {
+        prefs.save("inpaint_backend", backend);
+        prefs.save("local_edit", local);
+        const restored = prefs.restore(fields).at(-1);
+        assert.equal(restored.value, "after");
+        assert.equal(restored.visible, visible);
         assert.equal(prefs.inpaintControls(backend, local, false).at(-1).visible, visible);
+    }
+});
+
+test("obsolete or fractional slider values fall back to their defaults", () => {
+    const prefs = loadPreferences();
+    for (const name of ["inpaint", "tts"]) {
+        const temp = {name: name + ".temperature", initial: 1, minimum: 0, maximum: 1, step: 0.1};
+        const topk = {name: name + ".topk", initial: 25, minimum: 1, maximum: 100, step: 1};
+        const restored = () => [...prefs.restore([...fields, temp, topk])].slice(-2);
+        prefs.save(temp.name, 5);
+        prefs.save(topk.name, 1000);
+        assert.deepEqual(restored(), [1, 25]);
+        prefs.save(temp.name, 0.3);
+        prefs.save(topk.name, 2.5);
+        assert.deepEqual(restored(), [0.3, 25]);
+        prefs.save(topk.name, 100);
+        assert.deepEqual(restored(), [0.3, 100]);
     }
 });
 
