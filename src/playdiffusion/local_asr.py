@@ -68,14 +68,22 @@ def _recovery_speech_intervals(audio):
     return [(span["start"] / rate, span["end"] / rate) for span in speech]
 
 
-def transcribe_local(whisper_client, audio_path, model_name, *, language="en"):
+def transcribe_local(whisper_client, audio_path, model_name, progress=None, *, language="en"):
+    if progress is not None:
+        progress(.02, "Reading audio")
     audio = whisper_client.load_audio(audio_path)
+    if progress is not None:
+        progress(.08, f"Loading Whisper {model_name}")
     model = whisper_client.load_model(model_name)
+    if progress is not None:
+        progress(.20, f"Whisper {model_name} · Transcribing and timing words")
     first = _transcript(whisper_client.transcribe(model, audio, language=language))
     if not has_repetition_loop(*first):
         return first
 
     _LOG.warning("Whisper %s returned a long repetition. Retrying with independent windows.", model_name)
+    if progress is not None:
+        progress(.65, "Repeated text detected · Finding speech intervals")
     options = {}
     try:
         intervals = _recovery_speech_intervals(audio)
@@ -84,6 +92,8 @@ def transcribe_local(whisper_client, audio_path, model_name, *, language="en"):
             _LOG.info("Recovering Whisper transcript from %d speech regions", len(intervals))
     except Exception:
         _LOG.exception("Speech detection failed; retrying Whisper on the full recording")
+    if progress is not None:
+        progress(.75, f"Whisper {model_name} · Retrying transcription in independent windows")
     try:
         # Decode the original recording again so later speech and its timestamps
         # can be recovered even when the first pass drifted for many windows.

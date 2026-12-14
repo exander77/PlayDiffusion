@@ -87,13 +87,6 @@ def _load_model():
         raise RuntimeError("Expected the pinned CosyVoice3 2512 inference configuration.")
     inference, _, _ = config.decode("utf-8").partition("\nhifigan:")
     models = load_hyperpyyaml(StringIO(inference), overrides={"llm": None})
-    frontend = CosyVoiceFrontEnd(
-        get_tokenizer=partial(get_qwen_tokenizer, token_path=str(blank),
-                              version="cosyvoice3", skip_special_tokens=True),
-        feat_extractor=models["mel_spec_transform1"],
-        campplus_model=str(directory / "campplus.onnx"),
-        speech_tokenizer_model=str(directory / "speech_tokenizer_v3.onnx"),
-    )
     model = CosyVoice3Model(llm=_language_model(blank), flow=models["flow"], hift=models["hift"])
     for name, filename in (("llm", llm), ("flow", "flow.pt"), ("hift", "hift.pt")):
         weights = torch.load(directory / filename, map_location="cpu", mmap=True, weights_only=True)
@@ -102,6 +95,15 @@ def _load_model():
         layer = getattr(model, name)
         layer.load_state_dict(weights, strict=True, assign=True)
         layer.eval().to(model.device)
+    # Release the temporary network parameters before ONNX Runtime prepares
+    # its speech tokenizer. Both allocations otherwise peak at the same time.
+    frontend = CosyVoiceFrontEnd(
+        get_tokenizer=partial(get_qwen_tokenizer, token_path=str(blank),
+                              version="cosyvoice3", skip_special_tokens=True),
+        feat_extractor=models["mel_spec_transform1"],
+        campplus_model=str(directory / "campplus.onnx"),
+        speech_tokenizer_model=str(directory / "speech_tokenizer_v3.onnx"),
+    )
     return frontend, model
 
 

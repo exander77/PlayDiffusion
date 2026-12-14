@@ -73,7 +73,8 @@ def convert_selection(source, intervals, backend, engine_factory, reference, *,
                       targets=None, progress=None, scope=None, capture=None, skip_silence=True,
                       intelligibility=0., mix_mode="auto", group_short=True, seed=-1, mio_context=False,
                       take_count=1, take_reports=None, default_patches=None, default_previews=None,
-                      cosy_mode="standard", cosy_guidance=.7, cosy_steps=10, ranking="classic", humaneness_seed=0):
+                      cosy_mode="standard", cosy_guidance=.7, cosy_steps=10, ranking="classic", humaneness_seed=0,
+                      cleanup="off"):
     """Render the selected turns on one timeline, reusing each target once prepared.
 
     Optional targets map an original interval to (reference_path, source_range).
@@ -92,6 +93,11 @@ def convert_selection(source, intervals, backend, engine_factory, reference, *,
         raise ValueError("Choose a supported take ranking method.")
     if cosy_mode not in ("standard", "advanced", "references", "acoustic"):
         raise ValueError("Choose a supported CosyVoice mode.")
+    cleaner = None
+    if cleanup != "off":
+        from .voice_cleanup import VoiceCleaner
+
+        cleaner = VoiceCleaner(cleanup)
     controls = {}
     if backend == "seed-vc":
         controls.update(steps=steps, similarity=similarity, intelligibility=intelligibility)
@@ -134,6 +140,8 @@ def convert_selection(source, intervals, backend, engine_factory, reference, *,
 
     options = dict(progress=mix_progress, service=service, scope=scope) if progress is not None else {}
     options["mix_mode"] = mix_mode
+    if cleaner is not None:
+        options["cleaner"] = cleaner
     options["group_short"] = group_short
     if default_patches is not None:
         options.update(default_patches=default_patches, default_previews=default_previews)
@@ -150,6 +158,8 @@ def convert_selection(source, intervals, backend, engine_factory, reference, *,
         take_reports = {}
     if capture is not None:
         settings = {"skip_reference_silence": skip_silence, "mix_mode": mix_mode}
+        if cleaner is not None:
+            settings["cleanup"] = cleanup
         if take_count > 1:
             settings["ranking"] = ranking
         if backend == "cosyvoice":
@@ -192,6 +202,9 @@ def convert_selection(source, intervals, backend, engine_factory, reference, *,
         options["capture"] = capture_turn
     if not routes:
         return replace_voice(source, intervals, None, preview_files=preview_files, **options)
+    if cleaner is not None:
+        report(.01, f"Checking {cleaner.name} cleanup worker")
+        cleaner.check_available()
     if not service:
         report(.02, "Loading voice converter")
         from .voice_native import NativeVoiceConverter

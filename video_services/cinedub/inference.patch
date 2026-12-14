@@ -1,0 +1,56 @@
+diff --git a/stable_audio_tools/models/conditioners.py b/stable_audio_tools/models/conditioners.py
+index 764b152..402edb3 100644
+--- a/stable_audio_tools/models/conditioners.py
++++ b/stable_audio_tools/models/conditioners.py
+@@ -15 +14,0 @@ from .pretransforms import Pretransform
+-from ..training.utils import copy_state_dict
+@@ -22,5 +20,0 @@ from torch.nn import functional as F
+-from stable_audio_tools.models.naturalspeech2_pytorch.naturalspeech2_pytorch import PhonemeEncoder, DurationPitchPredictor, compute_pitch_pyworld, compute_pitch_pytorch, SpeechPromptEncoder
+-from stable_audio_tools.models.naturalspeech2_pytorch.naturalspeech2_pytorch import exists, AudioToMel, f0_to_coarse
+-from stable_audio_tools.models.naturalspeech2_pytorch.utils.utils import average_over_durations, create_mask
+-from stable_audio_tools.models.naturalspeech2_pytorch.utils.tokenizer import Tokenizer
+-from stable_audio_tools.models.naturalspeech2_pytorch.aligner import Aligner
+@@ -41 +34,0 @@ from moviepy.editor import VideoFileClip
+-import cv2
+@@ -45,0 +39 @@ import os
++import json
+@@ -62,5 +56,2 @@ def _resolve_weight_path(model_name: str) -> str:
+-    """Resolve `weights/<model_name>` under the repo root; fall back to
+-    the plain HF hub id (letting `AutoTokenizer/*.from_pretrained` handle
+-    the download) if the local dir is absent."""
+-    local = os.path.join(_PKG_ROOT, "weights", model_name)
+-    return local if os.path.isdir(local) else model_name
++    """Use only the pinned snapshots provisioned by download.py."""
++    return json.loads(os.environ["CINEDUB_TEXT_DIRS"])[model_name]
+@@ -1611,10 +1602 @@ class PostProcessConditioner(Conditioner):
+-        # DFN5B CLIP: resolve via HF hub by default. For offline / air-gapped
+-        # runs set CINEDUB_CLIP_LOCAL to either the directory containing
+-        # `open_clip_pytorch_model.bin` or the .bin file itself.
+-        clip_local = os.environ.get("CINEDUB_CLIP_LOCAL", None)
+-        create_kwargs = {}
+-        if clip_local:
+-            if os.path.isdir(clip_local):
+-                create_kwargs["cache_dir"] = clip_local
+-            else:
+-                create_kwargs["pretrained"] = clip_local
++        # OpenCLIP ignores the pretrained option on hf-hub URLs.
+@@ -1622,2 +1604,2 @@ class PostProcessConditioner(Conditioner):
+-            'hf-hub:apple/DFN5B-CLIP-ViT-H-14-384',
+-            **create_kwargs,
++            'local-dir:' + os.environ['CINEDUB_CLIP_DIR'],
++            device="cuda" if torch.cuda.is_available() else "cpu",
+diff --git a/stable_audio_tools/models/diffusion.py b/stable_audio_tools/models/diffusion.py
+index 7bb9695..f597fcd 100755
+--- a/stable_audio_tools/models/diffusion.py
++++ b/stable_audio_tools/models/diffusion.py
+@@ -835 +835,2 @@ def create_diffusion_cond_from_config(config: tp.Dict[str, tp.Any]):
+-            diffusion_model = DiTWrapper(diffusion_objective=diffusion_objective, add_cond_token_dim=add_cond_token_dim, **diffusion_model_config)
++            with torch.device("cuda" if torch.cuda.is_available() else "cpu"):
++                diffusion_model = DiTWrapper(diffusion_objective=diffusion_objective, add_cond_token_dim=add_cond_token_dim, **diffusion_model_config)
+diff --git a/stable_audio_tools/models/utils.py b/stable_audio_tools/models/utils.py
+index 5c4eebc..bfcdea5 100755
+--- a/stable_audio_tools/models/utils.py
++++ b/stable_audio_tools/models/utils.py
+@@ -16 +16 @@ def load_ckpt_state_dict(ckpt_path, use_ema=False):
+-        state_dict = torch.load(ckpt_path, map_location="cpu", weights_only=False)["state_dict"]
++        state_dict = torch.load(ckpt_path, map_location="cpu", weights_only=False, mmap=True)["state_dict"]

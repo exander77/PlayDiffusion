@@ -1,0 +1,11 @@
+einops==0.8.1
+fastapi==0.115.12
+huggingface-hub==0.34.4
+numpy==1.26.4
+omegaconf==2.3.0
+phonemizer==3.3.0
+python-multipart==0.0.20
+safetensors==0.5.3
+scipy==1.13.1
+soundfile==0.13.1
+uvicorn==0.34.3

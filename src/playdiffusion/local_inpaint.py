@@ -191,7 +191,7 @@ def _room_reference(source, rendered, gaps, left, right, frame, rate, voice):
 
 
 def _match_recording(source, rendered, words, left, right, rate, render_left, render_right, replacement,
-                     mix_info=None):
+                     mix_info=None, *, replacement_only=False):
     """Match the patch to corresponding words and pauses in the surrounding recording."""
     frame = max(1, round(0.02 * rate))
     # Times after the edit move by the actual difference in waveform lengths.
@@ -225,6 +225,10 @@ def _match_recording(source, rendered, words, left, right, rate, render_left, re
             pairs.append((np.median(voice_levels, axis=0), level))
     voice = np.median(voice_levels, axis=0).max() if voice_levels else 0
     room_reference = _room_reference(source, rendered, gaps, left, right, frame, rate, voice) if voice else None
+    if replacement_only and room_reference is not None:
+        # A worker supplies dry speech. Its surrounding pauses are copies of
+        # the source, so they cannot measure noise in the generated voice.
+        room_reference = room_reference[0], np.zeros_like(room_reference[1])
     ratios = []
     # A quiet channel can contain only the room tone we will restore below.
     # Don't count that energy a second time as part of the speaker's voice.
@@ -344,7 +348,7 @@ def _span_replacement(bounds, index, replacements, tolerance):
 
 
 def _mix_spans(source, rendered, words, spans, rate, token_rate, replacements, preceding_pcm, following_pcm,
-               *, preserve_neighbor_words=False, fixed_timing=False, mix_details=None):
+               *, preserve_neighbor_words=False, fixed_timing=False, mix_details=None, worker_details=None):
     """Splice each regenerated token interval with up to 60 ms of unchanged audio at either seam."""
     bounds = [
         (min(len(source), round(s.input_start * rate)), min(len(source), round(s.input_end * rate)),
@@ -380,6 +384,8 @@ def _mix_spans(source, rendered, words, spans, rate, token_rate, replacements, p
         # them. Divide that gap between the fades without overlapping them.
         fade_left = min(round(rate * 0.06), before // 2 if i else before)
         fade_right = min(round(rate * 0.06), after // 2 if i + 1 < len(bounds) else after)
+        if worker_details is not None:
+            fade_left = fade_right = 0
         splice_left, splice_right = left - fade_left, right + fade_right
         render_left, render_right = out_left - fade_left, out_right + fade_right
         # XLS-R can omit up to one 25 ms analysis window from the source
@@ -415,7 +421,8 @@ def _mix_spans(source, rendered, words, spans, rate, token_rate, replacements, p
                             and abs(right - word_end) <= tolerance)
         mix = {} if mix_details is not None else None
         patch = _match_recording(context, raw, context_words, before, right - start, rate,
-                                 render_left - raw_start, render_right - raw_start, target, mix)
+                                 render_left - raw_start, render_right - raw_start, target, mix,
+                                 replacement_only=worker_details is not None)
         peak = np.max(np.abs(patch), initial=0)
         if peak > 32767:
             patch *= 32767 / peak
@@ -445,7 +452,17 @@ def _mix_spans(source, rendered, words, spans, rate, token_rate, replacements, p
         # Ease from/to the actual adjacent PCM sample over 5 ms, including
         # insertions with no source samples available inside the splice.
         edge = min(round(rate * 0.005), len(patch) // 2)
-        if edge:
+        if worker_details is not None:
+            # Only the slot itself was synthesized. Fade inside it against
+            # the real multichannel recording, leaving both neighbors intact.
+            edge = min(round(rate * .008), len(patch) // 2)
+            ramp = (0.5 - 0.5 * np.cos(np.linspace(0, np.pi, edge)))[:, None]
+            patch[:edge] = source[left:left + edge] * (1 - ramp) + patch[:edge] * ramp
+            patch[-edge:] = patch[-edge:] * (1 - ramp) + source[right - edge:right] * ramp
+            fade_left = fade_right = edge
+            if mix is not None:
+                mix.update(worker_details[i])
+        elif edge:
             ramp = (0.5 - 0.5 * np.cos(np.linspace(0, np.pi, edge)))[:, None]
             if not fade_left and i == 0:
                 adjacent = source[splice_left - 1] if splice_left else preceding_pcm
@@ -543,19 +560,21 @@ def inpaint_f5_with_spans(request, *, device=None):
 
 def inpaint_local(engine, request, edit_spans=None, *, device=None):
     is_f5 = request.inpaint_backend == "f5-tts"
-    fixed_timing = is_f5 or request.keep_video_sync
+    external = request.inpaint_backend not in ("playdiffusion", "f5-tts")
+    local_only = external or is_f5
+    fixed_timing = local_only or request.keep_video_sync
     side = request.reference_context
-    if is_f5 and not request.local_edit:
-        raise ValueError("F5-TTS uses local edits. Enable 'Edit only near changed words'.")
+    if local_only and not request.local_edit:
+        raise ValueError("This model uses local edits. Enable 'Edit only near changed words'.")
     path = get_resource(request.audio)
     info = sf.info(path)
     rate = info.samplerate
     if rate < 16000:
         raise ValueError("Inpainting requires an input sample rate of at least 16000 Hz.")
-    source_text = request.input_text if is_f5 else unidecode(request.input_text)
-    target_text = request.output_text if is_f5 else unidecode(request.output_text)
-    if is_f5 and not source_text.strip():
-        raise ValueError("F5 needs the source transcript and word times. Run ASR for this recording first.")
+    source_text = request.input_text if local_only else unidecode(request.input_text)
+    target_text = request.output_text if local_only else unidecode(request.output_text)
+    if local_only and not source_text.strip():
+        raise ValueError("This model needs the source transcript and word times. Run ASR for this recording first.")
     has_selection = request.has_word_selection
     if has_selection:
         source_text, target_text = " ".join(source_text.split()), " ".join(target_text.split())
@@ -565,10 +584,10 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
     ref, hyp = alignment.references[0], alignment.hypotheses[0]
     times = _aligned_times(ref, request.input_word_times, info.duration) if has_selection or ref != hyp else None
     selected = selected_word_ranges(request, times or [])
-    edits = word_edits(request, alignment, times or [], fixed_duration=is_f5)
+    edits = word_edits(request, alignment, times or [], fixed_duration=local_only)
     if edits:
         if times:
-            context = 6 if is_f5 else engine.static_word_buffer + engine.dynamic_word_buffer
+            context = 6 if local_only else engine.static_word_buffer + engine.dynamic_word_buffer
             windows = plan_windows(edits, times, context, side)
         else:
             windows = None
@@ -592,6 +611,10 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
     output = []
     cursor = 0
     sample_shift = 0
+    native_alignment = None
+    if request.inpaint_backend == "firered-instruct":
+        from .inpaint_native import NativeAlignment
+        native_alignment = NativeAlignment()
     with TemporaryDirectory(prefix="playdiffusion-edit-") as directory:
         excerpt_path = Path(directory) / "context.wav"
         for edit_index, window in enumerate(windows, start=1):
@@ -636,7 +659,22 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
             options = {}
             if original.dtype != np.int16:
                 options["float_output"] = True
-            if is_f5:
+            worker_details = None
+            if external or (not is_f5 and (selected or request.keep_video_sync or side != "both" or window.split)):
+                # Preserve the global alignment. Aligning each crop afresh
+                # can choose a different occurrence when words repeat.
+                options["planned_edits"] = [
+                    type(edit)(edit.type, edit.ref_start_idx - left, edit.ref_end_idx - left,
+                               edit.hyp_start_idx - window.hyp_start, edit.hyp_end_idx - window.hyp_start)
+                    for edit in window.edits
+                ]
+            if external:
+                from .inpaint_services import render_service_excerpt
+
+                generated, token_spans, replacements, worker_details = render_service_excerpt(
+                    excerpt, options["planned_edits"], mono, rate, native_alignment)
+                generated_rate = token_rate = rate
+            elif is_f5:
                 # Word timestamps may fall between samples at an excerpt edge.
                 targets = [(max(0.0, a - start / rate), min(len(crop) / rate, b - start / rate))
                            for a, b in timed_targets]
@@ -646,14 +684,6 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
                 replacements = [tuple(round(t * rate) for t in target) if target else None for target in targets]
             else:
                 token_spans = []
-                if selected or request.keep_video_sync or side != "both" or window.split:
-                    # Preserve the global alignment. Aligning each crop afresh
-                    # can choose a different occurrence when words repeat.
-                    options["planned_edits"] = [
-                        type(edit)(edit.type, edit.ref_start_idx - left, edit.ref_end_idx - left,
-                                   edit.hyp_start_idx - window.hyp_start, edit.hyp_end_idx - window.hyp_start)
-                        for edit in window.edits
-                    ]
                 generated_rate, generated = engine._inpaint_full(
                     excerpt, edit_spans=token_spans, preserve_neighbor_words=request.preserve_neighbor_words,
                     **options,
@@ -689,7 +719,8 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
             for bounds, patch in _mix_spans(crop * 32768, samples, excerpt_times, token_spans,
                                             rate, token_rate, replacements, preceding_pcm, following_pcm,
                                             preserve_neighbor_words=request.preserve_neighbor_words,
-                                            fixed_timing=fixed_timing, mix_details=mix_details):
+                                            fixed_timing=fixed_timing, mix_details=mix_details,
+                                            worker_details=worker_details):
                 mixed_pcm = encode_patch(patch, subtype)
                 left, right = bounds.source
                 if diagnostics is not None:
@@ -706,7 +737,8 @@ def inpaint_local(engine, request, edit_spans=None, *, device=None):
                 cursor = splice_end
             if details:
                 save_edit_capture(
-                    diagnostics, edit_index, excerpt=excerpt, rate=rate, vocoder_rate=generated_rate,
+                    diagnostics, edit_index, excerpt=excerpt, rate=rate,
+                    vocoder_rate=worker_details[0]["native_rate_hz"] if worker_details else generated_rate,
                     source_start=start, output_shift=capture_shift, original=original[start:end],
                     subtype=subtype, raw_render=samples,
                     mixed_patch=np.concatenate(output[first_patch:]),

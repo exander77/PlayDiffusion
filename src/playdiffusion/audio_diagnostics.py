@@ -2,6 +2,7 @@
 
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -84,13 +85,22 @@ def _voice_comparison(original, final, rate, start_frame):
     }
 
 
-def _publish_capture(destination, rate, report, files):
+@contextmanager
+def _capture_stage(destination, report):
     """Keep incomplete comparisons out of the published run directory."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".writing-", dir=destination.parent) as tmp:
         stage = Path(tmp) / destination.name
         stage.mkdir()
         report["files"] = {}
+        yield stage
+        (stage / "levels.json").write_text(json.dumps(report, indent=2, allow_nan=False),
+                                            encoding="utf-8")
+        stage.rename(destination)
+
+
+def _publish_capture(destination, rate, report, files):
+    with _capture_stage(destination, report) as stage:
         for name, audio, subtype, begin, end in files:
             sf.write(stage / name, audio, rate, subtype=subtype)
             report["files"][name] = {
@@ -100,13 +110,88 @@ def _publish_capture(destination, rate, report, files):
                 "splice_in_file": _interval(begin, end, rate),
                 "splice_levels_per_channel": _levels(audio[begin:end]),
             }
-        (stage / "levels.json").write_text(json.dumps(report, indent=2, allow_nan=False),
-                                            encoding="utf-8")
-        stage.rename(destination)
+
+
+def _dub_levels(samples, rate, subtype):
+    """Measure gaps and full-scale samples on each file's native clock."""
+    block = max(1, round(.02 * rate))
+    starts = np.arange(0, len(samples), block)
+    sizes = np.minimum(block, len(samples) - starts)
+    # Average channel energy so out-of-phase stereo still registers as sound.
+    power = np.add.reduceat(np.mean(samples ** 2, axis=1), starts) / sizes
+    active = power >= 10 ** (-55 / 10)
+    boundaries = np.flatnonzero(np.diff(np.r_[False, ~active, False])).reshape(-1, 2)
+    bits = {"PCM_U8": 8, "PCM_16": 16, "PCM_24": 24, "PCM_32": 32}.get(subtype)
+    positive_limit = 1 - 2 ** (1 - bits) if bits else 1
+    full_scale = (samples <= -1) | (samples >= positive_limit)
+    return {
+        "sample_rate_hz": rate, "subtype": subtype, "channels": samples.shape[1],
+        "frames": len(samples), "duration_seconds": len(samples) / rate,
+        "levels_per_channel": _levels(samples),
+        "full_scale_samples_per_channel": full_scale.sum(axis=0).tolist(),
+        "window_frames": block, "quiet_threshold_dbfs": -55,
+        "quiet_seconds": int(sizes[~active].sum()) / rate,
+        "quiet_intervals": [_interval(int(a * block), min(len(samples), int(b * block)), rate)
+                            for a, b in boundaries],
+        "active_seconds": int(sizes[active].sum()) / rate,
+        "first_active_seconds": int(starts[active][0]) / rate if active.any() else None,
+        "last_active_end_seconds": int((starts + sizes)[active][-1]) / rate if active.any() else None,
+    }
+
+
+def save_dub_capture(directory, index, *, metadata, original=None, raw=None, fitted=None, reference=None):
+    """Publish the available stages of one take, even if rendering or fitting failed."""
+    try:
+        destination = Path(directory) / f"dub-{index:03d}"
+        report = dict(metadata)
+        start = report.get("start_seconds", 0)
+        end = report.get("end_seconds")
+        with _capture_stage(destination, report) as stage:
+            aligned = {}
+            source_clock = None
+            for name, path in (("original.wav", original), ("raw.wav", raw), ("fitted.wav", fitted)):
+                if path is None:
+                    continue
+                with sf.SoundFile(path) as sound:
+                    rate, subtype = sound.samplerate, sound.subtype
+                    samples = sound.read(dtype="float64", always_2d=True)
+                if not len(samples) or not np.isfinite(samples).all():
+                    raise ValueError(f"Invalid {name} samples.")
+                # Write audio alone, omitting filenames and any input metadata tags.
+                sf.write(stage / name, samples, rate, subtype=subtype)
+                report["files"][name] = _dub_levels(samples, rate, subtype)
+                if name == "raw.wav" and start is not None and end is not None and end > start:
+                    report["raw_to_target_duration_ratio"] = (len(samples) / rate) / (end - start)
+                if name == "original.wav":
+                    source_clock = (rate, len(samples))
+                if source_clock == (rate, len(samples)):
+                    aligned[name] = samples
+
+            if "fitted.wav" in aligned:
+                before, after = aligned["original.wav"], aligned["fitted.wav"]
+                rate = source_clock[0]
+                report["final_vs_original"] = _voice_comparison(before, after, rate, round((start or 0) * rate))
+                if reference is not None:
+                    try:
+                        from .speaker_embeddings import reference_comparison
+
+                        compare = reference_comparison(reference, local_files_only=True)
+                        scores = compare and compare(before, aligned.get("raw.wav"), after, rate)
+                        if scores:
+                            report["speaker_similarity"] = scores
+                    except (ImportError, OSError, RuntimeError, ValueError):
+                        # Keep the audio and level report if the optional encoder is unavailable.
+                        pass
+        print(f"Saved dubbing diagnostics: {destination}", flush=True)
+        return True
+    except (OSError, RuntimeError, TypeError, ValueError, OverflowError) as error:
+        print(f"Could not save dubbing diagnostics ({type(error).__name__})", flush=True)
+        return False
 
 
 def save_voice_capture(directory, index, *, rate, subtype, start_frame, original, raw_render,
-                       final, backend, preview, settings, mix, skipped_silence=False, speaker_similarity=None):
+                       final, backend, preview, settings, mix, skipped_silence=False, speaker_similarity=None,
+                       cleaned_render=None):
     """Save one selected turn on the source clock, omitting raw audio if no model ran."""
     try:
         destination = directory / f"voice-{index:03d}"
@@ -128,6 +213,10 @@ def save_voice_capture(directory, index, *, rate, subtype, start_frame, original
             raw = np.asarray(raw_render, dtype=np.float32)
             report["raw_vs_original"] = _voice_comparison(original, raw, rate, start_frame)
             files.append(("raw-render.wav", raw, "FLOAT", 0, len(raw)))
+        if cleaned_render is not None:
+            cleaned = np.asarray(cleaned_render, dtype=np.float32)
+            report["cleaned_vs_original"] = _voice_comparison(original, cleaned, rate, start_frame)
+            files.append(("cleaned-render.wav", cleaned, "FLOAT", 0, len(cleaned)))
         files.append(("final.wav", final, subtype, 0, len(final)))
         _publish_capture(destination, rate, report, files)
         print(f"Saved voice diagnostics: {destination}", flush=True)
@@ -149,7 +238,9 @@ def save_edit_capture(directory, index, *, excerpt, rate, vocoder_rate, source_s
         final = np.concatenate((original[:left], mixed_patch, original[right:]))
         raw_normalized = np.asarray(raw_render, dtype=np.float32) / 32768
         output_start = source_start + output_shift
-        generation_fields = {"inpaint_backend", "num_steps", "preserve_neighbor_words", "reference_context"}
+        generation_fields = {"inpaint_backend", "preserve_neighbor_words", "reference_context"}
+        if excerpt.inpaint_backend in ("playdiffusion", "f5-tts"):
+            generation_fields.add("num_steps")
         if excerpt.inpaint_backend == "playdiffusion":
             generation_fields.update(("guidance", "init_temp", "init_diversity", "topk", "rescale", "keep_video_sync",
                                       "audio_token_syllable_ratio"))

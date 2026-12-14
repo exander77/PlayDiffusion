@@ -164,7 +164,8 @@ def _mono_source(source):
     return (mono / max(1, np.max(np.abs(mono)))).astype(np.float32)
 
 
-def _mix_turn(source, rate, converter, on_chunk=None, diagnostics=None, prepared=None, mix_mode="auto"):
+def _mix_turn(source, rate, converter, on_chunk=None, diagnostics=None, prepared=None, mix_mode="auto",
+              cleaner=None, on_cleanup=None):
     mono = _mono_source(source)
     if not np.any(mono):
         if diagnostics is not None:
@@ -180,6 +181,14 @@ def _mix_turn(source, rate, converter, on_chunk=None, diagnostics=None, prepared
         offsets = [offset]
     if not np.any(converted):
         raise ValueError("The voice converter returned only silence.")
+    if diagnostics is not None:
+        diagnostics["raw_render"] = converted
+    if cleaner is not None:
+        converted = _convert_turn(converted, rate, cleaner, on_cleanup)
+        if not np.any(converted):
+            raise ValueError("Voice cleanup returned only silence. Try a different model or turn cleanup off.")
+        if diagnostics is not None:
+            diagnostics["cleaned_render"] = converted
 
     # Compare energy on the original timeline. Smooth across syllables so
     # individual pitches and transients do not modulate the gain.
@@ -243,7 +252,6 @@ def _mix_turn(source, rate, converter, on_chunk=None, diagnostics=None, prepared
         patch[a:b] = source[a:b]
         restored_frames += b - a
     if diagnostics is not None:
-        diagnostics["raw_render"] = converted
         diagnostics["mix"] = {
             "mode": "close" if close else "standard",
             "fade_frames": fade,
@@ -306,7 +314,7 @@ def _preview_samples(path, start, end, frames, rate, samples, subtype):
 
 def replace_voice(source_path, intervals, converter, *, preview=False, preview_files=None,
                   progress=None, service=False, scope=None, capture=None, mix_mode="auto", group_short=True,
-                  take_plans=None, take_reports=None, default_patches=None, default_previews=None):
+                  take_plans=None, take_reports=None, default_patches=None, default_previews=None, cleaner=None):
     """Return ((rate, samples), edit spans) for ordered turns in seconds.
 
     Pass one converter or an interval-to-converter dictionary. Each converter
@@ -363,21 +371,33 @@ def replace_voice(source_path, intervals, converter, *, preview=False, preview_f
                 raise ValueError("Provide a voice converter for each new selection.")
             plan = take_plans.get(tuple(interval)) if take_plans else None
             variants = plan.variants if plan else [(convert, "", {})]
+            grouped = number in prepared
 
-            def on_chunk(chunk, count):
+            def on_chunk(chunk, count, cleaning=False):
                 nonlocal first_request
-                position = completed + (b - a) * (attempt + (chunk - 1) / count) / len(variants)
-                desc = f"Converting {label}"
+                fraction = (chunk - 1) / count
+                # Grouped synthesis generates all candidates before cleaning
+                # the individual lines. Keep progress in that same order.
+                if cleaner is not None and not grouped:
+                    fraction = .8 + .2 * fraction if cleaning else .8 * fraction
+                fraction = (attempt + fraction) / len(variants)
+                if cleaner is not None and grouped:
+                    fraction = .8 + .2 * fraction if cleaning else .8 * fraction
+                position = completed + (b - a) * fraction
+                desc = f"Cleaning {item} with {cleaner.name}" if cleaning else f"Converting {label}"
                 if plan:
                     desc += f" · take {attempt + 1}/{len(variants)} · {variants[attempt][1]}"
                 if count > 1:
                     desc += f" · chunk {chunk}/{count}"
-                if service:
+                if service and not cleaning:
                     desc += " · Waiting for the service"
                     if first_request:
                         desc += " · First request may load the model"
                         first_request = False
                 progress(position / total, desc)
+
+            def on_cleanup(chunk, count):
+                on_chunk(chunk, count, cleaning=True)
 
             source = normalized_samples(samples[a:b])
             if number in groups:
@@ -392,6 +412,7 @@ def replace_voice(source_path, intervals, converter, *, preview=False, preview_f
                     if np.any(audio):
                         lines[i] = _mono_source(normalized_samples(audio))
                 if len(lines) > 1:
+                    grouped = True
                     label = "sentences " + ", ".join(map(str, lines)) + f" of {len(ranges)}"
                     for attempt, (candidate, _, _) in enumerate(variants):
                         if progress is not None:
@@ -405,7 +426,8 @@ def replace_voice(source_path, intervals, converter, *, preview=False, preview_f
             for attempt, (candidate, _, _) in enumerate(variants):
                 record = dict(raw_render=None, mix={}) if capture is not None else None
                 mixes.append(_mix_turn(source, rate, candidate, on_chunk if progress is not None else None,
-                                       record, rendered[attempt] if rendered else None, mix_mode=mix_mode))
+                                       record, rendered[attempt] if rendered else None, mix_mode=mix_mode,
+                                       cleaner=cleaner, on_cleanup=on_cleanup if progress is not None else None))
                 records.append(record)
                 if not np.any(source):
                     break

@@ -52,7 +52,8 @@ class BaseInput(BaseModel):
 
 
 class InpaintInput(BaseInput):
-    inpaint_backend: Literal["playdiffusion", "f5-tts"] = "playdiffusion"
+    inpaint_backend: Literal["playdiffusion", "f5-tts", "cosyvoice-tts", "cosyvoice-rl",
+                             "qwen-tts", "firered-instruct", "voicecraft"] = "playdiffusion"
     regenerate_word_range: Optional[tuple[StrictInt, StrictInt]] = Field(
         default=None, description="Regenerate this zero-based ASR word range (start inclusive, "
                                   "end exclusive) in addition to changes in the output transcript.",

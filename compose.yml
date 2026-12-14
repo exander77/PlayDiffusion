@@ -29,10 +29,18 @@ services:
       PLAYDIFFUSION_MIOCODEC_URL: "${PLAYDIFFUSION_MIOCODEC_URL:-http://127.0.0.1:7869}"
       PLAYDIFFUSION_VEVO2_URL: "${PLAYDIFFUSION_VEVO2_URL:-http://127.0.0.1:7870}"
       PLAYDIFFUSION_HUMANENESS_URL: "${PLAYDIFFUSION_HUMANENESS_URL:-http://127.0.0.1:7871}"
+      PLAYDIFFUSION_DEEPFILTER_URL: "${PLAYDIFFUSION_DEEPFILTER_URL:-http://127.0.0.1:7880}"
+      PLAYDIFFUSION_RESEMBLE_ENHANCE_URL: "${PLAYDIFFUSION_RESEMBLE_ENHANCE_URL:-http://127.0.0.1:7881}"
       PLAYDIFFUSION_COSYVOICE_TTS_URL: "${PLAYDIFFUSION_COSYVOICE_TTS_URL:-http://127.0.0.1:7872}"
       PLAYDIFFUSION_COSYVOICE_RL_URL: "${PLAYDIFFUSION_COSYVOICE_RL_URL:-http://127.0.0.1:7873}"
+      PLAYDIFFUSION_DRAMABOX_URL: "${PLAYDIFFUSION_DRAMABOX_URL:-http://127.0.0.1:7874}"
+      PLAYDIFFUSION_WANGP_URL: "${PLAYDIFFUSION_WANGP_URL:-http://127.0.0.1:7877}"
+      PLAYDIFFUSION_CINEFORGE_URL: "${PLAYDIFFUSION_CINEFORGE_URL:-http://127.0.0.1:7876}"
+      PLAYDIFFUSION_CINEDUB_URL: "${PLAYDIFFUSION_CINEDUB_URL:-http://127.0.0.1:7875}"
       PLAYDIFFUSION_QWEN_TTS_URL: "${PLAYDIFFUSION_QWEN_TTS_URL:-http://127.0.0.1:7863}"
       PLAYDIFFUSION_FIRERED_URL: "${PLAYDIFFUSION_FIRERED_URL:-http://127.0.0.1:7864}"
+      PLAYDIFFUSION_FIRERED_INSTRUCT_URL: "${PLAYDIFFUSION_FIRERED_INSTRUCT_URL:-http://127.0.0.1:7878}"
+      PLAYDIFFUSION_VOICECRAFT_URL: "${PLAYDIFFUSION_VOICECRAFT_URL:-http://127.0.0.1:7879}"
       PLAYDIFFUSION_CHATTERBOX_TTS_URL: "${PLAYDIFFUSION_CHATTERBOX_TTS_URL:-http://127.0.0.1:7865}"
       PLAYDIFFUSION_XTTS_URL: "${PLAYDIFFUSION_XTTS_URL:-http://127.0.0.1:7866}"
       PLAYDIFFUSION_CHATTERBOX_MTL_URL: "${PLAYDIFFUSION_CHATTERBOX_MTL_URL:-http://127.0.0.1:7867}"
@@ -76,6 +84,21 @@ services:
       dockerfile: cosyvoice/Dockerfile
     image: playdiffusion-cosyvoice:local
 
+  deepfilter:
+    profiles: ["deepfilter"]
+    network_mode: host
+    build:
+      context: ./vc_services/deepfilter
+    image: playdiffusion-deepfilter:local
+
+  resemble-enhance:
+    <<: *tts-service
+    profiles: ["resemble-enhance"]
+    build:
+      context: ./vc_services
+      dockerfile: resemble_enhance/Dockerfile
+    image: playdiffusion-resemble-enhance:local
+
   humaneness:
     <<: *tts-service
     profiles: ["voices", "humaneness"]
@@ -102,6 +125,30 @@ services:
     volumes:
       - "./cache/huggingface:/app/.cache/huggingface"
       - "./cache/whisper:/root/.cache/whisper"
+
+  dramabox:
+    <<: *tts-service
+    profiles: ["tts", "video", "dramabox"]
+    build:
+      context: ./tts_services
+      dockerfile: dramabox/Dockerfile
+    image: playdiffusion-dramabox:local
+
+  cineforge:
+    <<: *tts-service
+    profiles: ["video", "cineforge"]
+    build:
+      context: ./video_services
+      dockerfile: cineforge/Dockerfile
+    image: playdiffusion-cineforge:local
+
+  cinedub:
+    <<: *tts-service
+    profiles: ["video", "cinedub"]
+    build:
+      context: ./video_services
+      dockerfile: cinedub/Dockerfile
+    image: playdiffusion-cinedub:local
 
   cosyvoice-tts:
     <<: *tts-service
@@ -131,6 +178,22 @@ services:
       context: ./tts_services
       dockerfile: qwen/Dockerfile
     image: playdiffusion-qwen-tts:local
+
+  firered-instruct:
+    <<: *tts-service
+    profiles: ["firered-instruct"]
+    build:
+      context: ./tts_services
+      dockerfile: firered_instruct/Dockerfile
+    image: playdiffusion-firered-instruct:local
+
+  voicecraft:
+    <<: *tts-service
+    profiles: ["voicecraft"]
+    build:
+      context: ./tts_services
+      dockerfile: voicecraft/Dockerfile
+    image: playdiffusion-voicecraft:local
 
   firered:
     <<: *tts-service

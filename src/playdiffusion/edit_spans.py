@@ -120,7 +120,7 @@ def word_edits(request, alignment, word_times, *, fixed_duration=False):
 
     edits = _combine_edits(chunks, selections, word_times)
     if fixed_duration and any(edit.type != "substitute" for edit in edits):
-        raise ValueError("F5 requires a fixed-duration replacement. Select the affected words "
+        raise ValueError("This model requires a fixed-duration replacement. Select the affected words "
                          "and provide replacement text, or use PlayDiffusion for insertions and deletions.")
     if not fixed_duration and word_times:
         for edit in edits:

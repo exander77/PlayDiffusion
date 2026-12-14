@@ -4,15 +4,59 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const { runInNewContext } = require("node:vm");
 
-function loadPreferences() {
-    const stored = new Map();
+function loadPreferences(document, stored = new Map()) {
     const window = {};
     const script = readFileSync(join(__dirname, "../demo/browser_preferences.js"), "utf8");
     runInNewContext(`(${script})()`, {
-        window, localStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value) },
+        window, document, getComputedStyle: panel => panel.style,
+        localStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value) },
     });
     return window.playDiffusionPreferences;
 }
+
+test("H3 requests require an explicit choice on each new page, shared by speech and dubbing", async () => {
+    const stored = new Map();
+    const dialogs = [];
+    const document = {
+        createElement(tag) {
+            assert.equal(tag, "dialog");
+            const check = {checked: false};
+            const button = {disabled: true};
+            return {
+                check, button, setAttribute() {}, remove() {}, showModal() { dialogs.push(this); },
+                querySelector(name) { return name === "input" ? check : button; },
+                close(value) { this.returnValue = value; this.onclose(); },
+            };
+        },
+        body: {append() {}},
+    };
+    const prefs = loadPreferences(document, stored);
+    const names = ["tts_backend", "territory_confirmed"];
+    const tts = () => prefs.renderRequest(["wangp", true], names);
+    const dub = () => prefs.dubRequest([null, 1, 4, "wangp", true], 5);
+    assert.equal(prefs.renderRequest(["dramabox", true], names)[1], false);
+    assert.equal(dialogs.length, 0);
+    const first = tts();
+    assert.equal(dialogs.length, 1);
+    dialogs[0].close("cancel");
+    assert.equal((await first)[1], false);
+    const second = dub();
+    dialogs[1].close("confirm");
+    assert.equal((await second)[4], false);
+    const third = tts();
+    dialogs[2].check.checked = true;
+    dialogs[2].check.onchange();
+    assert.equal(dialogs[2].button.disabled, false);
+    dialogs[2].close("confirm");
+    assert.equal((await third)[1], true);
+    assert.equal((await dub())[4], true);
+    assert.equal(dialogs.length, 3);
+    assert.equal(stored.size, 0);
+    const reload = loadPreferences(document, stored).renderRequest(["wangp", true], names);
+    assert.equal(dialogs.length, 4);
+    dialogs[3].close("");
+    assert.equal((await reload)[1], false);
+});
 
 test("change and Run events agree on revisions when sync or speaker context changes", () => {
     const prefs = loadPreferences();
@@ -28,6 +72,22 @@ test("change and Run events agree on revisions when sync or speaker context chan
         assert.equal(prefs.editRevision([...settings, sync, context]), expected);
         const args = [...structuredClone(settings), 0, oldState, sync, context, "old output"];
         assert.deepEqual([...prefs.renderRequest(args, names)], [...settings, expected, null, sync, context]);
+    }
+});
+
+test("Voice Samples remembers its tab and ASR settings separately from Voice Conversion", () => {
+    const stored = new Map();
+    const prefs = loadPreferences(undefined, stored);
+    const inputs = [...fields, {name: "voice.sample_reuse", initial: true},
+                    {name: "voice.sample_asr", initial: "Local Whisper"}, {name: "voice.asr", initial: "Local Whisper"}];
+    prefs.save("voice.sample_reuse", false);
+    prefs.save("voice.sample_asr", "Qwen3-ASR-1.7B");
+    for (const active of ["voice-samples", "voice-replace", "video-dub"]) {
+        const document = {getElementById: id => ({style: {display: id === active ? "block" : "none"}})};
+        loadPreferences(document, stored).saveMode();
+        const restored = loadPreferences(undefined, stored).restore(inputs);
+        assert.equal(restored[0].selected, active);
+        assert.deepEqual([...restored].slice(-3), [false, "Qwen3-ASR-1.7B", "Local Whisper"]);
     }
 });
 
@@ -191,13 +251,30 @@ test("moving pending words to the checked list keeps an immediate Run current", 
     assert.equal(request(["one", null, null, ["k:3|k:4"]]).at(-2), 3);
 });
 
+const workers = ["cosyvoice-tts", "cosyvoice-rl", "qwen-tts", "firered-instruct", "voicecraft"];
 const fields = [
-    {name: "inpaint_backend", initial: "playdiffusion", choices: ["playdiffusion", "f5-tts"]},
+    {name: "inpaint_backend", initial: "playdiffusion", choices: ["playdiffusion", "f5-tts", ...workers]},
     {name: "local_edit", initial: true}, {name: "preserve_neighbor_words", initial: true},
     {name: "audio_diagnostics", initial: false}, {name: "f5.steps", initial: 32, minimum: 1, maximum: 100},
     {name: "keep_video_sync", initial: true},
     {name: "reference_context", initial: "both", choices: ["both", "before", "after"]},
 ];
+
+test("optional workers restore timed edits even after disabling local PlayDiffusion", () => {
+    const prefs = loadPreferences();
+    prefs.save("local_edit", false);
+    for (const key of workers) {
+        prefs.save("inpaint_backend", key);
+        const [, backend, , neighbors, diagnostics, , sync, context] = prefs.restore(fields);
+        assert.equal(backend, key);
+        assert.ok(neighbors.interactive && diagnostics.interactive && context.visible);
+        assert.equal(sync.visible, false);
+        const [pd, f5, local] = prefs.inpaintControls(key, false, false);
+        assert.ok(!pd.visible && !f5.visible && !local.visible);
+        const names = ["inpaint_backend", "use_manual_ratio", "audio_token_syllable_ratio"];
+        assert.equal(prefs.renderRequest([key, true, 30], names)[2], null);
+    }
+});
 
 test("video sync defaults on and restores the user's choice only in local PlayDiffusion", () => {
     const prefs = loadPreferences();

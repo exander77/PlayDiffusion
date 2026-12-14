@@ -90,10 +90,18 @@ def empty_transcript():
     return (*_controls(None), "", None, "", gr.update(visible=False))
 
 
-def _detect(index, count):
+def detect_cast(index, count):
     try:
         labels = voice_speakers.detect_speakers(index, count)
-        return cast.new_cast(index, labels)
+        plan = cast.new_cast(index, labels)
+        speakers = len(plan["speakers"])
+        uncertain = sum(label == UNCERTAIN for label in labels.values())
+        noun = "speaker" if speakers == 1 else "speakers"
+        note = f"Detected **{speakers} {noun}**."
+        if uncertain:
+            note += f" **{uncertain} of {len(labels)}** lines marked uncertain."
+        plan["detection_note"] = note
+        return plan
     except ValueError as error:
         raise ValueError(f"Speaker detection failed. {error}") from error
     except Exception as error:
@@ -107,9 +115,12 @@ def transcript_controls(index, status, automatic, count):
     plan = cast.new_cast(index)
     if automatic:
         try:
-            plan = _detect(index, count)
+            plan = detect_cast(index, count)
         except ValueError as error:
             gr.Warning(str(error))
+            plan["detection_note"] = "Speaker detection failed. You can retry or assign speakers manually."
+    else:
+        plan["detection_note"] = "Automatic speaker detection was off when this transcript loaded."
     return (*_controls(plan), index["text"], index["words"], status, gr.update(visible=True))
 
 
@@ -120,7 +131,7 @@ def edit_cast(action, plan, version, selected, speaker, lines, name, reference, 
         if action == "detect":
             # A fresh cast must also get new upload controls even for the same recording.
             original = {key: plan[key] for key in ("source", "text", "words", "sentences")}
-            return _controls(_detect(original, count))
+            return _controls(detect_cast(original, count))
         if action == "add":
             updated = cast.add_speaker(plan, name)
             return _controls(updated, selected, updated["speakers"][-1], lines or ())
@@ -341,7 +352,49 @@ def _speaker_preview(plan, key, backend, skip_silence, preview_reference):
     return gr.update(value=prepared, visible=True)
 
 
-def speaker_card(plan, slot, person, outputs, defaults, cache_excerpt, backend, skip_silence, preview_reference):
+def sample_choices(batch):
+    choices = []
+    for key, voice in batch["voices"].items():
+        count = voice["count"]
+        lines = "1 line" if count == 1 else f"{count} lines"
+        choices.append((f"{voice['name']} · {lines} · {voice['seconds']:.2f} s", key))
+    return choices
+
+
+def sample_path(batch, audio, rows, choice):
+    if not batch or (batch["audio"], batch["rows"]) != (audio, rows):
+        raise gr.Error("Build voice samples from the current lines first.")
+    if not isinstance(choice, str) or choice not in batch["voices"]:
+        raise gr.Error("Choose a built voice sample first.")
+    return batch["voices"][choice]["raw"]
+
+
+def sample_picker(batch, key, slot):
+    """Offer the same voices for the default and for individual speakers."""
+    choices = sample_choices(batch)
+    samples_key = (*key, "samples", batch["id"])
+    with gr.Row(key=samples_key):
+        choice = gr.Dropdown(choices, label="Built voice sample", interactive=True,
+                             value=choices[0][1] if len(choices) == 1 else None,
+                             key=(*samples_key, "choice"), elem_id=f"speaker-sample-{slot}")
+        caption = "Use sample as default" if slot == "default" else "Use sample"
+        use = gr.Button(caption, size="sm", scale=0, key=(*samples_key, "apply"), elem_id=f"use-sample-{slot}")
+    return choice, use
+
+
+def default_sample(sample_inputs, reference, mode):
+    batch = sample_inputs[0]
+
+    @gr.render(inputs=batch, triggers=[batch.change], show_progress="hidden")
+    def render_default(current):
+        if current:
+            choice, use = sample_picker(current, ("default",), "default")
+            use.click(lambda *args: (sample_path(*args), "upload"), [*sample_inputs, choice], [reference, mode],
+                      api_name=False)
+
+
+def speaker_card(plan, slot, person, outputs, defaults, cache_excerpt, backend, skip_silence, preview_reference,
+                 sample_inputs, batch):
     """Use a stable key for each speaker slot, independent of their editable name."""
     key = (plan["roster_id"], slot)
     index, version, selection, _, lines = outputs[:5]
@@ -354,6 +407,9 @@ def speaker_card(plan, slot, person, outputs, defaults, cache_excerpt, backend, 
                 convert = gr.Button("Convert all", size="sm", key=(*key, "convert"))
                 keep = gr.Button("Keep original", size="sm", key=(*key, "keep"))
                 default = gr.Button("Use default", size="sm", key=(*key, "default"))
+            if batch:
+                # Speaker names and numbering in separate recordings are unrelated.
+                choice, sample = sample_picker(batch, key, slot)
             with gr.Accordion("Reference from sentences", open=False, key=(*key, "chooser")):
                 first, last = reference_picker(plan, key)
                 assign = gr.Button("Use sentences", size="sm", key=(*key, "bind"))
@@ -415,3 +471,15 @@ def speaker_card(plan, slot, person, outputs, defaults, cache_excerpt, backend, 
     bind([keep.click], "keep")
     bind([default.click], "default")
     bind([assign.click], "sentences")
+
+    def apply_sample(current, stamp, checked, pending, *values):
+        if not current or current.get("roster_id") != key[0]:
+            return gr.skip()
+        path = sample_path(*values)
+        result = edit_cast("default", current, stamp, checked, current["speakers"][slot],
+                           pending, None, path, "upload", None, None, 0)
+        return *result, gr.update(value=path)
+
+    if batch:
+        sample.click(apply_sample, [index, version, selection, lines, *sample_inputs, choice], [*outputs, audio],
+                     concurrency_id="edit-voice-cast", concurrency_limit=1, api_name=False, show_progress="hidden")

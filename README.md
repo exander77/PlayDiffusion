@@ -15,7 +15,20 @@ Local Whisper and Qwen can supply the transcript and word timings for editing. T
 
 Standalone launches keep Gradio sharing off by default. Set `GRADIO_SHARE=true` to request a public share link. PlayDiffusion downloads and loads each model component when a task first uses it. F5 can run without loading PlayDiffusion weights.
 
+After a server restart, copy any unsaved text from the old tab before reloading. The editor displays a reload notice when the server session changes. For tabs opened before the restart check was introduced, use a hard refresh once. An old page can otherwise send events to the wrong Gradio controls.
+
 ## Editing a word in a long recording
+
+In **Inpaint**, upload audio, record with the microphone, or drop an MP4, MOV, MKV or WebM into the video input. The original video appears in a player and its first soundtrack loads into the waveform. The extracted WAV keeps the sample rate, channel count and any silence before a late start. Run ASR or use a cached transcript, edit the words and click **Run Inpainter**.
+
+The full edited WAV remains available under **Output audio**. You can export the same edit in several formats without running the model again.
+
+- For video, choose **MP4 soundtrack** and click **Export edited MP4**. The app copies the first video stream without re-encoding it and adds one edited soundtrack. It omits extra tracks, subtitles and chapters. The picture must be compatible with MP4. Leave **Keep video sync** on for local edits or use F5-TTS. Export pads or trims the end of the audio to match the picture and cannot correct timing changes within the recording.
+- **AAC** is the default for MP4. **ALAC** uses lossless compression at up to 24-bit precision. **Original codec** re-encodes the edited audio using the source codec when supported. A lossy codec can lose quality on each encode.
+- The full edited video preview starts up to five seconds before the first change. If the browser can play the picture but lacks ALAC support, the preview plays the edited WAV alongside it. The download keeps the selected codec.
+- For a separate audio file, choose **Audio-only format** and click **Export audio**. Choices include the original codec, WAV, FLAC, MP3 and AAC or ALAC in an M4A file.
+
+In **Voice Conversion**, upload a video to preview the original picture and load its first soundtrack automatically. After converting the recording, you can preview and download the complete MP4. **Video Dubbing** has its own full MP4 export and preview. Video import and format conversion require FFmpeg and ffprobe, included in the Docker image.
 
 The demo remembers your active tab, inpainting model, ASR backend and model, checkboxes, and advanced settings when you return to the same address in the same browser. Inpaint and Text to Speech keep separate sampling settings.
 
@@ -31,13 +44,13 @@ With the default **PlayDiffusion** inpainter, run transcription to get word time
 
 **Speaker context** controls which neighboring speech the local models hear. Leave **Both sides** selected for a continuous line. For the first word of a new speaker, choose **After edit** to exclude the previous line. For the last word before a speaker change, choose **Before edit**. This applies to every edit in the run. Each needs an unchanged, audible word on the selected side within the context window of up to six words and five seconds. The browser remembers the setting. The Python option is `reference_context="both"`, `"before"` or `"after"`.
 
-Both models split long chains of separate edits at unchanged words to keep excerpts short. A single long replacement stays together. Local edits copy the decoded samples outside each highlighted splice exactly. The full output, previews and region downloads use WAV with the source sample rate, channel count and PCM or floating-point bit depth. For example, 24-bit stereo WAV and FLAC inputs produce 24-bit stereo WAVs. Lossy inputs such as MP3 export to 32-bit float WAV to avoid another lossy encode.
+The editor splits long chains of separate edits at unchanged words to keep excerpts short. A single long replacement stays together. Local edits copy the decoded samples outside each highlighted splice exactly. The full output, previews and region downloads use WAV with the source sample rate, channel count and PCM or floating-point bit depth. For example, 24-bit stereo WAV and FLAC inputs produce 24-bit stereo WAVs. Lossy inputs such as MP3 export to 32-bit float WAV to avoid another lossy encode.
 
 **Keep video sync** is on by default for local PlayDiffusion edits. It gives each replacement the duration of its original region, including any neighbors you regenerate. Later audio stays at the same sample positions even with multiple edits. The model controls the timing of individual syllables within each region. If a replacement sounds rushed, shorten the wording or include a longer phrase. Turn the switch off to allow duration changes and use the syllable ratio setting. The browser remembers your choice. F5 always fits the original duration.
 
 ### Regenerate several words or phrases
 
-Both PlayDiffusion and F5-TTS can regenerate correctly spelled words and change the wording in the same run. In **Desired output text**, put square brackets around each word or phrase you want to hear again. For example, if the original says “The hippogriffs flew over the old castle”, enter `The [hippogriffs] soared over [the old castle]`. The **Original words / Replacement words** table shows all three edits in recording order.
+All seven inpainting choices can regenerate correctly spelled words and change the wording in the same run. In **Desired output text**, put square brackets around each word or phrase you want to hear again. For example, if the original says “The hippogriffs flew over the old castle”, enter `The [hippogriffs] soared over [the old castle]`. The **Original words / Replacement words** table shows all three edits in recording order.
 
 | Original words | Replacement words |
 | --- | --- |
@@ -69,7 +82,7 @@ In Python, set `keep_video_sync=True` on `InpaintInput` to lock local edits to t
 
 ### Using F5-TTS for a pronunciation repair
 
-Select **F5-TTS** under **Inpainting model** in the Inpaint tab. You can reuse the same ASR transcript and word times with either inpainter.
+In **Inpaint**, choose **F5-TTS** under **Inpainting model** below the transcript. You can switch models using the same ASR transcript and word times. The separate **ASR Backend** and **Local Whisper Model** controls choose how the transcript is generated.
 
 - If the text needs correcting, change the word or phrase in **Desired output text** and click **Run Inpainter**.
 - To give another word a new take in the same run, use the timestamped word selectors.
@@ -79,11 +92,33 @@ F5 fits a replacement into the original time span and uses surrounding speech as
 
 The first F5 edit downloads about 1.4 GB into the mounted Hugging Face cache. The supplied F5TTS_v1_Base checkpoint targets English and Mandarin Chinese and is licensed under CC BY-NC 4.0. [F5-TTS model card](https://huggingface.co/SWivid/F5-TTS) · [Checkpoint language details](https://github.com/SWivid/F5-TTS/blob/main/src/f5_tts/infer/SHARED.md)
 
+### Optional inpainting models
+
+Start the app and one worker from the directory containing `compose.yml`. For example, use the following command for CosyVoice 3 Base.
+
+```sh
+docker compose up -d --build playdiffusion cosyvoice-tts
+```
+
+Choose the matching **Inpainting model** below the transcript. To try a different worker, run `docker compose up -d --build` with its service name. The first generation downloads missing weights to the shared Hugging Face cache. Each worker stays loaded until stopped. On a shared GPU, release idle workers with a command such as `docker compose stop cosyvoice-tts`.
+
+| Model | Compose service | How it edits |
+| --- | --- | --- |
+| CosyVoice 3 Base | `cosyvoice-tts` | Synthesizes only the new words using a nearby voice sample and its transcript. |
+| CosyVoice 3 RL | `cosyvoice-rl` | Uses the same voice reference method with the RL language model. |
+| Qwen3-TTS | `qwen-tts` | Uses the 1.7B Base voice cloning model. |
+| [FireRedTTS3-Instruct](https://github.com/FireRedTeam/FireRedTTS3) | `firered-instruct` | Edits a local clip of up to 20 seconds. The app checks the returned transcript and uses Qwen3-ForcedAligner to locate the replacement. The Instruct checkpoint adds about 8.5 GB if Base is already cached. |
+| [VoiceCraft](https://github.com/jasonppy/VoiceCraft#license) | `voicecraft` | Fills a timed mask in up to 16 seconds of English speech. The GigaSpeech 830M checkpoint and codec use about 4.5 GB. Review the upstream model and code licenses before use. |
+
+For CosyVoice and Qwen, provide at least a second of nearby speech from the same speaker. **Speaker context** lets you choose which side supplies the voice. The existing Text to Speech workers serve these three models. FireRed Instruct and VoiceCraft have their own loopback services on ports 7878 and 7879. Only change `PLAYDIFFUSION_FIRERED_INSTRUCT_URL` or `PLAYDIFFUSION_VOICECRAFT_URL` to a trusted endpoint. The app sends local audio excerpts and text to these services.
+
+All five workers fit each replacement to the original word interval, match levels and blend inside the edit. The editor keeps the recording length and the samples outside the selected regions. If a replacement would require a speed change beyond 0.5×–2×, select a longer phrase or turn off **Preserve neighboring words**. Use PlayDiffusion for standalone insertions or deletions. **Save edit diagnostics** records the generated and fitted durations and tempo ratio for each splice.
+
 ## Text to Speech
 
 Select **Text to Speech** to speak new text in a reference voice. Use **Voice Conversion** when you already have the spoken performance.
 
-1. Choose a speech model and enter the text you want spoken. Upload or record 6–10 seconds of clean speech from one speaker. You can also use **Use a reference from Inpaint** to copy just the specified interval.
+1. Choose a speech model and enter the text you want spoken. Upload or record 6–10 seconds of clean speech from one speaker. References are optional for DramaBox and MiniMax H3. You can also use **Use a reference from Inpaint** to copy just the specified interval.
 2. Where a reference transcript is offered, type the words in the clip or click **Transcribe reference** and correct them. A blank transcript runs local Whisper automatically. The cache matches the reference recording, Whisper model and reference language. Select **English** to reuse matching English Inpaint transcriptions. You can set the output language separately. A transcript with unreliable word times can be cached as text for synthesis. Inpaint and sentence selection still require valid timestamps.
 3. Click **Convert to Speech**. Download the WAV from **Generated speech**. The filename includes the reference name and model. The browser remembers model settings and languages. It does not store the reference transcript or input text as preferences.
 
@@ -94,6 +129,8 @@ Select **Text to Speech** to speak new text in a reference voice. Use **Voice Co
 | [Qwen3-TTS 1.7B Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) | `qwen-tts` | Ten languages and automatic language selection. Use the reference transcript for cloning or select **Use speaker embedding only** to skip transcription. |
 | [CosyVoice 3 0.5B Base](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512/tree/main) | `cosyvoice-tts` | Uses `llm.pt`. Try 3–10 seconds of clean speech. The text determines the language. |
 | [CosyVoice 3 0.5B RL](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512/tree/main) | `cosyvoice-rl` | Uses `llm.rl.pt`, the reinforcement-learned language model. Compare pronunciation and voice match with Base on the same text and reference. |
+| [DramaBox · LTX-2.3](https://huggingface.co/ResembleAI/Dramabox) | `dramabox` | English. Direct the performance with text and optionally a 3–30 second reference. Uses up to the first ten seconds. Includes a Perth watermark. |
+| [MiniMax H3 · WanGP](tts_services/wangp/README.md) | Separate WanGP worker | Scripted dialogue with up to three voice samples. Requires territory and license confirmation. |
 | [FireRedTTS3 Base](https://github.com/FireRedTeam/FireRedTTS3) | `firered` | 24 languages including Czech. Choose the output language and provide a matching reference transcript. Spell out numbers and abbreviations. This service runs locally without the optional external text normalizer. |
 | [Chatterbox Turbo](https://github.com/resemble-ai/chatterbox) | `chatterbox-tts` | English. Requires more than five seconds of reference audio. Supports `[laugh]`, `[cough]` and `[chuckle]`. |
 | [XTTS-v2](https://huggingface.co/tts-hub/XTTS-v2) | `xtts` | 17 languages including Czech. Requires the license opt-in below. |
@@ -103,11 +140,13 @@ For either **CosyVoice 3** model, start with **Clone with reference transcript**
 
 To start both variants alongside the app, run `docker compose up -d --build playdiffusion cosyvoice-tts cosyvoice-rl`. Each adds about 2 GB of language model weights. They share about 2.4 GB of cached files with the CosyVoice converter. Each service loads its own copy into memory. For a local checkpoint, mount the pinned 2512 directory inside the service and set `COSYVOICE_TTS_MODEL_DIR` to that absolute path. The configuration must match the published revision.
 
+For **DramaBox**, put a description such as “A woman speaks quietly with playful suspicion” in **Voice and delivery**. Enter ordinary dialogue in **Text to speak**, or quote the words and write actions outside the quotes, for example `"Who's there?" She sighs. "It's you."` Leave the duration at zero to estimate it, or choose 1–45 seconds. The model rounds to a roughly 0.32 second grid. Change the seed for another take. The [archived research code](https://github.com/resemble-ai/DramaBox) uses LTX-2.3's audio component. The ROCm service loads the released weights and 4-bit Gemma text encoder and skips the optional reference denoiser.
+
 Both Chatterbox speech models retain the Perth watermark. Chatterbox Multilingual uses its built-in fallbacks for Chinese word segmentation, Hebrew diacritics and Russian stress marks. The optional services accept 1–30 seconds of reference audio, subject to model-specific limits above.
 
 ### Starting optional speech models on ROCm
 
-From the folder containing `compose.yml`, start all optional TTS services with the following command.
+From the folder containing `compose.yml`, start the Compose-managed TTS services with the following command. The WanGP worker runs separately.
 
 ```bash
 docker compose --profile tts up -d --build
@@ -117,17 +156,133 @@ For just one model, replace `tts` with its profile from the table. To also start
 
 **XTTS-v2** requires acceptance of the [Coqui Public Model License](https://tts-hub.github.io/cpml/LICENSE.txt), which limits the model and its outputs to noncommercial use. Include the license or its URL when sharing the model or generated audio. The default configuration leaves acceptance unset. If you agree to the terms, add `COQUI_TOS_AGREED=1` to `.env` next to `compose.yml` and run `docker compose --profile xtts up -d --build` to apply the setting.
 
-Each optional service downloads its weights to `./cache/huggingface` on first use and retains its loaded model until stopped. FireRed alone needs about 12.3 GB of downloads. Stop unused services to release memory, for example `docker compose --profile tts stop firered`. Check first-run progress with `docker compose --profile tts logs -f firered`.
+The Compose services download weights to `./cache/huggingface` on first use and retain loaded models until stopped. FireRed alone needs about 12.3 GB of downloads. Stop unused services to release memory, for example `docker compose --profile tts stop firered`. Check first-run progress with `docker compose --profile tts logs -f firered`.
 
-The app sends text, the reference WAV and any required transcript to the selected service. The default endpoints listen on loopback. Qwen uses port 7863, FireRed 7864, Turbo 7865, XTTS 7866, Chatterbox Multilingual 7867, CosyVoice Base 7872 and CosyVoice RL 7873. Only override `PLAYDIFFUSION_QWEN_TTS_URL`, `PLAYDIFFUSION_FIRERED_URL`, `PLAYDIFFUSION_CHATTERBOX_TTS_URL`, `PLAYDIFFUSION_XTTS_URL`, `PLAYDIFFUSION_CHATTERBOX_MTL_URL`, `PLAYDIFFUSION_COSYVOICE_TTS_URL` or `PLAYDIFFUSION_COSYVOICE_RL_URL` with a trusted endpoint.
+The app sends text, the reference WAV and any required transcript to the selected service. The default endpoints listen on loopback. Qwen uses port 7863, FireRed 7864, Turbo 7865, XTTS 7866, Chatterbox Multilingual 7867, CosyVoice Base 7872, CosyVoice RL 7873 and DramaBox 7874. Only override `PLAYDIFFUSION_QWEN_TTS_URL`, `PLAYDIFFUSION_FIRERED_URL`, `PLAYDIFFUSION_CHATTERBOX_TTS_URL`, `PLAYDIFFUSION_XTTS_URL`, `PLAYDIFFUSION_CHATTERBOX_MTL_URL`, `PLAYDIFFUSION_COSYVOICE_TTS_URL`, `PLAYDIFFUSION_COSYVOICE_RL_URL` or `PLAYDIFFUSION_DRAMABOX_URL` with a trusted endpoint.
+
+### MiniMax H3 through WanGP
+
+**Powered by MiniMax H3.** Check the [MiniMax H3 license](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) and [WanGP terms](https://github.com/deepbeepmeep/WanGP/blob/main/LICENSE.txt). The H3 community license excludes the European Union, United Kingdom, United States and South Korea. The restrictions cover hosting, use and outputs. Operators should review the distribution and user terms before offering access.
+
+On an eligible host, follow the [WanGP worker setup](tts_services/wangp/README.md). Activate the installed WanGP Python environment and run these commands from the PlayDiffusion checkout.
+
+```bash
+export WANGP_ROOT=/absolute/path/to/WanGP
+python -m pip install fastapi uvicorn python-multipart numpy soundfile
+python tts_services/wangp/service.py
+```
+
+In another terminal, run `docker compose up -d --build playdiffusion`. The app uses `http://127.0.0.1:7877` by default. Keep the worker private. Use `PLAYDIFFUSION_WANGP_URL` only for a trusted endpoint.
+
+The first H3 generation in **Text to Speech** or **Video Dubbing** asks you to confirm eligibility and agree to the license. **Confirm and generate** lets WanGP automatically download missing model files into its own storage on the first valid request. Starting the worker, checking its health, selecting the model or cancelling the dialog never triggers the download. Confirmation applies to both tabs until you reload the page. It is a user declaration and does not check your location.
+
+In **Text to Speech**, try one block per turn with optional voice samples in speaker order. Provide 2–15 seconds per sample. WanGP shares a 15-second budget across references. Set the duration limit to 4–300 seconds. The app starts at 30 seconds.
+
+```text
+Speaker 1:
+[English, softly] Is anyone there?
+
+Speaker 2:
+[English, quietly] I'm by the window.
+```
+
+## Video Dubbing
+
+Use **Video Dubbing** to replace selected lines in an existing video. **Transcript and speakers** analyzes the full soundtrack and lets you choose a different voice and model for each person. **Manual clip** works on a single short scene and also accepts silent videos.
+
+After generating or exporting an MP4, use **Full video preview** above the download to play the entire movie and seek between edits. The player uses the same file you can download, including for partial exports. If your browser cannot decode the original video codec, download the MP4 and open it in a compatible player.
+
+From the directory with `compose.yml`, start the app and the workers you want. For example, the following command starts both scripted models with public weights and CosyVoice 3 for voice conversion.
+
+```bash
+docker compose up -d --build playdiffusion cineforge dramabox cosyvoice
+```
+
+| Model | Input and limits | First download |
+| --- | --- | --- |
+| [Fun-CineForge](https://huggingface.co/FunAudioLLM/Fun-CineForge) | One speaker, 2.1–10 seconds, English or Chinese. Supply a 3–10 second reference. It uses facial features from the picture and can use the original audio to locate the active speaker. | About 14 GB |
+| [CineDub](https://huggingface.co/Dalision/cinedub) | One or two English speakers, 1–10 seconds. Uses the picture and a script. References are optional. Requires gated model access. | About 17 GB |
+| [DramaBox](https://github.com/resemble-ai/DramaBox) | One English speaker, 1–10 seconds. Synthesizes from the script, delivery, duration and optional reference. It does not analyze the picture. | About 17 GB, shared with Text to Speech |
+| [MiniMax H3 · WanGP](tts_services/wangp/README.md) | One or two speakers, 1–10 seconds. The worker receives only the script, directions and optional voice samples. The app fits the generated speech to the scene. | Automatic after confirmation in the app, shared with Text to Speech |
+| CosyVoice 3 | Transcript workflow, 0.5–10 seconds per take. Converts the recorded voice and keeps the original wording and performance. Requires a target voice. | Shared with Voice Conversion |
+
+### Transcript and speakers
+
+For the default setup, start the app and both voice workers with `docker compose up -d --build playdiffusion cineforge cosyvoice`. Upload a video, set a target voice for each speaker and click **Generate dubbed MP4**. This processes the checked lines in one run and makes a full-length MP4 available to download. The app copies the original video stream, mixes the finished takes into the first soundtrack and encodes that track once as mono or stereo AAC. It omits other audio tracks and subtitles.
+
+1. **Analyze on upload** transcribes the movie automatically in this workflow. The manual clip workflow skips this step. Choose **Local Whisper** with automatic language detection or English, or **Qwen3-ASR-1.7B** for English. Choose a starting model under **Model for new speakers**. You can change each person's model later. To use different recognition settings or analyze manually, click **Analyze video**.
+2. Leave **Reuse cached ASR** on to reuse matching timed transcripts. Video analysis uses a deterministic 16 kHz mono copy. Inpaint and Voice Conversion keep the original rate and channels, so their cache entries can differ. The app keeps speaker assignments, edited scripts and generated takes in the session. Reanalyzing or changing the movie resets them.
+3. Check the detected speakers. The local WeSpeaker model groups lines across the entire recording. Set **Speaker count** to 0 for automatic detection or enter the expected total. Very short or ambiguous lines can remain **Uncertain**. Detection can mistake rapid handoffs or overlapping speech. It does not separate simultaneous voices.
+4. Rename speakers, add missing ones and upload a clean voice for each, or choose **Source sentences** and select a first and optional last sentence. The range includes intervening audio. With optional references, an unreferenced model can produce a different voice across takes.
+5. All assigned lines start selected. **Select all**, **Deselect all** and **Invert selection** apply across the dialogue. On a speaker card, use **Select speaker**, **Deselect speaker** or **Invert lines** to change just that person's checkboxes. **Only this speaker** clears the other speakers' lines. Assigning an **Uncertain** line selects it, and changing it back to **Uncertain** clears it. You can override individual **Dub** checkboxes at any time.
+6. Play the original lines, correct the speaker dropdowns and type the script in **New dialogue**. For unchanged wording and delivery, choose **CosyVoice 3**. Choose a scripted model to change the words. Select a line and a word to split an unedited sentence, or merge adjacent lines from the same speaker.
+7. **Backup model for short lines** applies when grouping nearby checked phrases and using available silence cannot meet the primary model's minimum duration. By default CosyVoice 3 converts the original performance using the same target voice. It cannot change words. For an edited line, select a scripted backup with a shorter minimum. Start the selected worker before generating. Choose **No backup** to use only the assigned model. The report lists any backup takes.
+8. **Generate dubbed MP4** reuses matching takes and generates missing ones. The app can divide long unedited dialogue at word boundaries. If any selected lines fail, the app lists them and offers a clearly marked partial MP4 with their original audio, provided at least one full selected line succeeded. Fix the issue and click again to reuse completed work. Changes to a voice, model, script, grouping or mix settings require fresh takes for the affected intervals.
+9. For detailed review, **Generate selected dialogue** prepares takes without assembling the movie. Compare the original and dubbed previews and download raw or fitted WAVs. **Regenerate chosen sentence** retries the take containing the checked line. Change the seed for another scripted performance. **Export selected dialogue to MP4** requires every selected take to be ready. Generate missing takes or uncheck those lines before exporting. The working previews use lower-resolution video.
+
+On a memory-limited host, finish transcription before loading the voice models. In an 8 GB LXC on Strix Halo, loading Qwen3-ASR while a warm CosyVoice worker was resident could exhaust the container's RAM. Stop unused workers with a command such as `docker compose stop cosyvoice`, analyze the video, then restart the required worker with `docker compose up -d cosyvoice`. The app and its open editor can stay running.
+
+### Manual clip
+
+1. Upload a local MP4, MOV, MKV or WebM, enter **Start** and **End** times in seconds and click **Preview original selection**. H.264 MP4 is the safest choice for browser playback and export.
+2. Write the dialogue or click **Transcribe selection** to replace the text with the local Whisper result. This uses the shared ASR cache for the selected audio. Correct the words and add speaker labels yourself for two-speaker scenes.
+3. For CineDub or MiniMax H3, enter one turn per line, starting with `A:` and using `B:` for the other speaker. Give both voices a reference or leave both blank. CineDub uses three seconds of reference in total, split equally between speakers. For H3, supply at least two seconds per voice and use the delivery fields for language and style. For the other models, enter plain text for one speaker.
+4. Set the voice and delivery instructions and click **Generate dialogue**. First use may take several minutes. Compare the original and dubbed previews. Save **Raw speech** to hear the model output and **Fitted selection** to hear the audio prepared for the movie. Changing settings clears the generated result.
+5. Click **Export full video** to download an MP4. Export reuses the fitted audio. The video stream is copied at original resolution and frame rate. The output has one mono or stereo AAC track based on the first input soundtrack. Other tracks and subtitles are omitted. Source video codecs incompatible with MP4 require conversion before upload.
+
+The working preview is a 25 fps copy up to 960 × 540. The mixer uses pitch-preserving tempo adjustment if needed, keeps the selected sample count, matches overall speech level and fades across 15 ms at each boundary. New dialogue can still differ in mouth timing and expression. Quiet stereo differences can retain some room sound. Music, effects and voices in the center of the original mix can disappear inside the interval. Use separate dialogue and ambience tracks when available. Export re-encodes the soundtrack, including audio outside the selection.
+
+If the generated audio is less than half or more than twice the selection length, **Raw speech** remains available. Adjust the script or the selection and generate again to enable export.
+
+### Dubbing diagnostics
+
+Turn on **Save dubbing diagnostics** in **Video Dubbing** before generating. The setting is off by default and remembered in this browser for both workflows. In **Transcript and speakers**, you can also turn it on after a run and click **Generate selected dialogue** again. The app saves matching cached takes without generating them again. **Manual clip** captures during generation only.
+
+Compose saves each take under `./diagnostics/<run>/dub-001/` beside the Compose file. Compare `original.wav`, `raw.wav` and `fitted.wav` to check the source, the model output before fitting, and the exact audio prepared for the movie. Only available stages are saved. A failed fit keeps the raw speech. A transcript generation failure records the error type.
+
+`levels.json` includes the script, timings, model and backup choice, seed, mix settings, levels, quiet intervals measured in 20 ms windows and any reported face detection count. A cached WeSpeaker model can also compare the original and fitted speech to a single target voice. Short samples are less reliable. Timing changes can cause large level differences even when every word is present.
+
+The app does not save the video or a separate copy of the voice reference in this folder. The audio and text stay on the server until you delete them. Turn capture off when you finish testing.
+
+### CineDub setup
+
+Review the [CineDub](https://huggingface.co/Dalision/cinedub) and [T5Gemma](https://huggingface.co/google/t5gemma-ml-ml-ul2) model terms. Both require access from your Hugging Face account. CineDub has noncommercial restrictions. After approval, set a read token in your shell as `HF_TOKEN` for the download command only. The worker checks access to the gated files before downloading and uses the mounted cache for later inference.
+
+```bash
+docker compose build cinedub
+docker compose run --rm -e HF_TOKEN cinedub python download.py
+docker compose run --rm cinedub python download.py --check
+docker compose up -d --build playdiffusion cinedub
+```
+
+The `video` profile builds all three workers. The app uses loopback by default. Only point `PLAYDIFFUSION_CINEDUB_URL` (7875), `PLAYDIFFUSION_CINEFORGE_URL` (7876) and `PLAYDIFFUSION_DRAMABOX_URL` (7874) at services you trust. CineDub receives the silent selection, script and selected voice samples. Fun-CineForge can also receive the selection's audio. DramaBox receives only text, synthesis controls and any chosen voice reference. See the [CineDub notes](video_services/cinedub/NOTICE.md) and [Fun-CineForge notes](video_services/cineforge/NOTICE.md) for backend tests and model details.
+
+To test DramaBox offline from the PlayDiffusion checkout after building its image, run the following command.
+
+```bash
+docker run --rm --network none -v "$PWD/tts_services/dramabox/tests:/tests:ro" playdiffusion-dramabox:local python -m unittest discover -s /tests
+```
+
+### Other options for video audio
+
+For an existing recording where the actor's delivery matters, try **Voice Conversion** with CosyVoice 3 first. [ElevenLabs Voice Changer](https://elevenlabs.io/docs/overview/capabilities/voice-changer) offers a hosted speech-to-speech workflow. [MiniMax Speech](https://platform.minimax.io/docs/api-reference/speech-t2a-http) can synthesize a fresh Czech line from text for subsequent timing adjustment. [BytePlus Seed Audio](https://docs.byteplus.com/en/docs/modelark/seed-audio-1-5) takes video and a script for dubbing. These hosted alternatives would require sending inputs to a provider. None of the included workflows calls them. For ambient sound and effects, see [MMAudio](https://github.com/hkchengrex/MMAudio) and [HunyuanVideo Foley](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley).
 
 ## Converting a speaker's voice
 
 The **Voice Conversion** tab combines whole-recording and selective conversion on the source timeline. The original Python `PlayDiffusion.rvc()` method remains available.
 
+### Extract voices from one recording and use them in another
+
+1. In **Voice Samples**, upload the recording that supplies the voices. Use audio, MP4, MOV, MKV or WebM. Choose local Whisper or Qwen3-ASR and click **Analyze reference**. The app reuses a matching cached transcript by default. If you already loaded a recording in **Voice Conversion**, **Copy recording from Voice Conversion** also brings over its transcript, speaker corrections and checked lines with assigned speakers.
+2. Play the lines and correct the speaker labels. Assign **Uncertain** lines before checking them. Use **Select all**, **Invert selection** or **Uncheck all** across speakers. **Select speaker** and **Uncheck speaker** change only the chosen speaker’s lines. **Suggest for all speakers** picks whole lines within each voice’s time limit. Skip music, noisy passages and overlapping voices. Speaker detection cannot isolate people talking simultaneously.
+3. Click **Build voice samples** once. Each speaker with checked lines gets a separate WAV download. With multiple speakers you can also download the full set as a ZIP. Use **Sample to preview** to hear how the model and silence settings in **Voice Conversion** affect each sample. CosyVoice 3, for example, uses up to 10 seconds.
+4. Click **Open Voice Conversion** and upload the recording to edit. For a single voice, choose a **Built voice sample** and click **Use sample as default**. For several voices, choose **Selected sentences**, run ASR and pick a built sample on each speaker’s card. Click **Use sample** on each card, review the checked sentences and click **Convert selection**. Speaker numbers in the two recordings are independent.
+
+The samples stay available across tabs during the current session. Changing the reference recording, labels or checked lines clears the sample list until you rebuild. Voices already assigned in **Voice Conversion** stay in place. Download WAVs before reloading the page to reuse them later. Each WAV contains all its checked lines in recording order at the original sample rate and channel count. Adjacent lines stay continuous, with a 60 ms pause between separate excerpts.
+
 ### Select sentences and speakers
 
-1. Choose **Selected sentences**. Click **Use Inpaint recording** to copy the original audio, ASR settings, transcript and word times. Edits in **Desired output text** stay in Inpaint. You can also upload a recording here and click **Run ASR** or **Use cached transcript**. Both tabs use the same mounted `./cache/asr` directory and match the recording by content and ASR settings.
+1. Choose **Selected sentences**. Click **Use Inpaint recording** to copy the original audio, matching video if present, ASR settings, transcript and word times. Edits in **Desired output text** stay in Inpaint. You can also upload audio or video here and click **Run ASR** or **Use cached transcript**. Both tabs use the same mounted `./cache/asr` directory and match the recording by content and ASR settings.
 2. In **Speakers**, check the detected voices. Leave **Speaker count** at 0 for automatic estimation, or enter a known count. **Add speaker** generates the next available name, such as **Speaker 3**. Change the name and click **Rename** to update every assigned line without losing the reference.
 3. Upload or record clean speech in each speaker's **Reference voice** field. For PlayDiffusion, try 20–30 seconds because the encoder pads short references to 30 seconds. For Seed-VC v2 and ChatterboxVC, start with 8–10 seconds. You can also open **Reference from sentences**, pick **First sentence** and click **Use sentences**. Choose **Last sentence** for a continuous excerpt from the start of the first through the end of the last, including pauses. Check that the entire excerpt contains just the target speaker.
 4. Loading a reference checks that speaker’s lines for conversion. **Keep original** unchecks the lines and retains the reference. **Convert all** checks them again. To share a reference, choose **Upload reference**, **Source range** or **Source sentences** at the top, then click **Use default** on each relevant speaker.
@@ -136,11 +291,26 @@ The **Voice Conversion** tab combines whole-recording and selective conversion o
 
 Speaker detection uses the WeSpeaker project's [VoxCeleb ResNet34](https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34) on CPU. The first use downloads about 45 MB to the Hugging Face cache. See the [upstream model credits and license](https://github.com/wenet-e2e/wespeaker/blob/master/docs/pretrained.md#model-license). The app groups whole ASR sentences and phrases. Brief or indistinct lines may appear as **Uncertain**. Check any sentence that contains more than one voice. Use **Time range** for part of a sentence.
 
-The ASR cache stores the original transcript and timings. Speaker assignments are local to the current session. Loading another transcript or clicking **Detect speakers** again resets those assignments.
+Voice Conversion and Video Dubbing use the same speaker detection for audio and video. When punctuation splits an uninterrupted phrase into short fragments, the detector can listen to them together. You can still play, assign and convert each line separately. Automatic detection can also find a recurring speaker from several consistent short replies. Isolated interjections under 0.6 seconds usually need manual assignment.
+
+The ASR cache stores the original transcript and timings. Use **Detect speakers** to repeat detection without transcribing again. This resets speaker names, references and selections. Loading another transcript also resets those assignments.
 
 **Skip silence in voice references** is on by default for uploads, recordings and sentence ranges, including each speaker's own target. It trims quiet ends and shortens quiet gaps of at least half a second, leaving about 100 ms beside speech. If the selection is at least a second long, cleanup keeps at least one second. Each model's duration limit applies after cleanup. The browser remembers this setting.
 
 Use **Listen to prepared reference** to check the exact excerpt before conversion. If you hear a missing breath or quiet syllable, disable cleanup and listen again. The original upload, source timing and pauses in the performance remain unchanged. Background music and other voices can still be heard in a reference. Pick a different excerpt if you hear them.
+
+### Clean converted speech
+
+**Voice cleanup** defaults to **Off**. The browser remembers your choice. Start the optional worker for the model you want on the server.
+
+| Model | When to try it | Startup command |
+| --- | --- | --- |
+| [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) | Hiss or background noise. Runs on x86-64 CPU with a 12 dB attenuation limit. The image includes the model. | `docker compose up -d --build deepfilter` |
+| [Resemble Enhance](https://github.com/resemble-ai/resemble-enhance) | Muffled or degraded speech. Uses ROCm when available and downloads about 680 MiB on first use into the shared Hugging Face cache. | `docker compose up -d --build resemble-enhance` |
+
+Try **Preview** on a short sentence first. Each new take passes through the chosen worker before level matching, stereo placement, blending and take comparison. The worker receives only the converted mono speech. The original recording, reference and unchecked lines bypass it. A reused preview has already been processed. Changing the setting clears saved previews.
+
+Both workers preserve the number of samples. DeepFilterNet3 uses 16-bit PCM internally. Resemble Enhance can change timbre or consonants. Cleanup can reduce noise, but words that were generated incorrectly may still need a new take. Any music or other voices within a converted sentence may also be affected.
 
 ### Preview and save
 
@@ -151,6 +321,10 @@ For a partial conversion, click **Preview** to compare one line with the origina
 Use **Sentence to preview or play** to choose any checked line across all speakers. The dropdown shows the transcript number, speaker, time and text. After conversion, switching sentences loads the saved excerpts immediately. The full recordings stay available below. To play an unchecked line, use **Play** in the transcript.
 
 Download the full WAV from **Converted recording** or save individual regions with up to three seconds of surrounding audio on either side.
+
+For a video, finish **Convert selection** or **Convert recording**. Choose **MP4 soundtrack** and click **Export converted MP4** to preview and download the full movie. When comparing takes, use **Export best fit MP4** and **Export default MP4** separately. A sentence preview alone cannot be exported as a movie.
+
+The export copies the first video stream without re-encoding and includes one converted soundtrack. Additional tracks, chapters and subtitles are omitted. **AAC** is the default. **Original codec** re-encodes the edited audio using the source codec where supported. **ALAC** preserves the mixed audio losslessly. Uploading or recording new audio detaches the previous movie.
 
 ### Measure similarity
 
@@ -220,7 +394,9 @@ Turn on **Save conversion diagnostics** before clicking **Preview** or **Convert
 
 Compare `original.wav`, `raw-render.wav` and `final.wav` on the same timeline. The raw file contains the mono model output at the source rate after trimming, resampling and any chunk joins, before level matching or fades. Listen for garbling there first. If only the final file sounds wrong, check `levels.json` for the selection times, model settings, gain limits, peak reduction and per-channel peak and RMS levels. The report lists the original target duration, silence removed, time cut by the model limit and duration used. Diagnostics omit target reference files and paths.
 
-If the conversion reuses a preview, its original and final WAVs are saved again with `reused_preview` set to true. The raw file stays in the preview's run folder. Preview again with diagnostics enabled if you need a new raw file. Pure silence skips synthesis and has no raw file.
+With **Voice cleanup** enabled, compare `raw-render.wav` to `cleaned-render.wav` to isolate the effect of cleanup. The report includes the cleanup model and levels before mixing.
+
+If the conversion reuses a preview, its original and final WAVs are saved again with `reused_preview` set to true. Raw and cleaned files stay in the preview's run folder. Preview again with diagnostics enabled if you need new files. Pure silence skips synthesis and has no raw file.
 
 For new takes, `mix.lines_in_model_request` counts the lines sharing a generation, `mix.chunk_crop_offsets_ms` reports timing corrections and `mix.treble_cut_db` records the treble reduction. Separate diagnostic folders are saved for each line even when several share a model request.
 

@@ -1,10 +1,51 @@
 () => {
     const prefix = "playdiffusion.preferences.v1.";
-    const modes = ["inpaint", "tts", "voice-replace"];
+    const modes = ["inpaint", "tts", "voice-samples", "voice-replace", "video-dub"];
     let lastVoice;
     let voiceRevision = 0;
     let lastEdit;
     let editRevision = 0;
+    // This acknowledgement only lasts for this page. Never restore it with model settings.
+    let h3Confirmed = false;
+    let h3Dialog;
+
+    function confirmH3() {
+        if (h3Confirmed) return Promise.resolve(true);
+        if (h3Dialog) return h3Dialog;
+        const dialog = document.createElement("dialog");
+        dialog.id = "wangp-permission";
+        dialog.setAttribute("aria-labelledby", "wangp-permission-heading");
+        dialog.innerHTML = `
+            <form method="dialog">
+              <h2 id="wangp-permission-heading">Before downloading MiniMax H3</h2>
+              <p>The published license excludes the <strong>European Union, United Kingdom,
+                United States and South Korea</strong>. These restrictions also apply to hosted
+                services and use of the output.</p>
+              <p>When you generate audio, WanGP will automatically download missing files on the
+                configured worker. The main checkpoint alone is about 21 GB (INT8) or 40 GB (BF16).
+                Allow extra space for the text encoder and other dependencies.</p>
+              <p><a href="https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE"
+                    target="_blank" rel="noopener noreferrer">Read the MiniMax H3 license</a></p>
+              <label><input type="checkbox"> I confirm that I am outside the excluded territories,
+                that the deployment and use are outside them, and that I agree to the license.</label>
+              <div><button value="cancel" autofocus>Cancel</button>
+                <button value="confirm" disabled>Confirm and generate</button></div>
+            </form>`;
+        const check = dialog.querySelector("input");
+        const approve = dialog.querySelector('button[value="confirm"]');
+        check.onchange = () => { approve.disabled = !check.checked; };
+        document.body.append(dialog);
+        h3Dialog = new Promise(resolve => {
+            dialog.onclose = () => {
+                h3Confirmed = check.checked && dialog.returnValue === "confirm";
+                dialog.remove();
+                h3Dialog = null;
+                resolve(h3Confirmed);
+            };
+            dialog.showModal();
+        });
+        return h3Dialog;
+    }
 
     function read(name) {
         try {
@@ -44,7 +85,12 @@
     }
 
     window.playDiffusionPreferences = {
-        save, diagnostics,
+        save, diagnostics, confirmH3,
+        async dubRequest(args, count) {
+            const values = args.slice(0, count);
+            values[count - 1] = values[3] === "wangp" && await confirmH3();
+            return values;
+        },
         seedPreset(steps, similarity, intelligibility) {
             // Updating a slider from a button skips its input event.
             save("voice.steps", steps);
@@ -101,21 +147,32 @@
                 data.edit_order = null;
             }
             // Gradio validates Number inputs even when the editor ignores them.
-            if (!data.use_manual_ratio || data.inpaint_backend === "f5-tts" || (data.local_edit && data.keep_video_sync)
+            if (!data.use_manual_ratio || (data.inpaint_backend && data.inpaint_backend !== "playdiffusion")
+                    || (data.local_edit && data.keep_video_sync)
                     || (data.tts_backend && data.tts_backend !== "playdiffusion")) {
                 data.audio_token_syllable_ratio = null;
             }
             if (data.tts_backend && data.tts_backend !== "f5-tts") data.duration = null;
+            if ("territory_confirmed" in data) {
+                data.territory_confirmed = false;
+                if (data.tts_backend === "wangp") {
+                    return confirmH3().then(confirmed => {
+                        data.territory_confirmed = confirmed;
+                        return names.map(name => data[name]);
+                    });
+                }
+            }
             if (data.inpaint_backend === "playdiffusion" && !data.local_edit) data.reference_context = "both";
             return names.map(name => data[name]);
         },
         inpaintControls(model, local, current, firstWord, added, desired) {
             const f5 = model === "f5-tts";
-            const enabled = f5 || local;
+            const pd = model === "playdiffusion";
+            const enabled = !pd || local;
             const selected = firstWord != null || added?.length > 0 || /(?:^|[^\\])(?:\\\\)*\[/.test(desired || "");
             const visibility = visible => ({__type__: "update", visible});
-            return [visibility(!f5), visibility(f5), visibility(!f5), diagnostics(enabled, current),
-                    {__type__: "update", interactive: enabled || selected}, visibility(!f5 && local),
+            return [visibility(pd), visibility(f5), visibility(pd), diagnostics(enabled, current),
+                    {__type__: "update", interactive: enabled || selected}, visibility(pd && local),
                     visibility(enabled)];
         },
         restore(fields) {
@@ -126,7 +183,7 @@
             if (previousMode === "rvc" && voiceMode >= 0) values[voiceMode] = "entire";
             const local = values[fields.findIndex(field => field.name === "local_edit")];
             const backend = values[fields.findIndex(field => field.name === "inpaint_backend")];
-            const localControls = local || backend === "f5-tts";
+            const localControls = local || backend !== "playdiffusion";
             const index = fields.findIndex(field => field.name === "audio_diagnostics");
             values[index] = diagnostics(localControls, values[index]);
             const neighbors = fields.findIndex(field => field.name === "preserve_neighbor_words");

@@ -80,6 +80,7 @@ class VoiceCastTests(unittest.TestCase):
         self.assertEqual(copied[3]["text"], self.text)
         self.assertEqual(copied[3]["words"], self.words)
         self.assertEqual(copied[3]["speakers"], [])
+        self.assertIn("was off", copied[3]["detection_note"])
         self.assertEqual(app["voice_editor"].read_lines(copied[3], copied[5])[1], [])
         self.assertEqual(copied[9].count("Play sentence "), 4)
         self.assertEqual(copied[9].count("Speaker for sentence "), 4)
@@ -99,8 +100,34 @@ class VoiceCastTests(unittest.TestCase):
         warning.assert_called_once()
         self.assertEqual(list(loaded["sentences"].values()), list(plan["sentences"].values()))
         self.assertEqual(loaded["speakers"], [])
+        self.assertIn("failed", loaded["detection_note"])
         self.assertFalse(app["cache_offer"](self.source, "Local Whisper", "large")["visible"])
         self.assertIsNotNone(voice_cast.add_speaker(loaded, "Guest"))
+
+    def test_punctuation_split_in_cached_video_keeps_two_speakers_and_separate_edits(self):
+        app = self.load_demo()
+        text = "Already? I could. You know. Why? Hmm. Fair."
+        spans = [(.2, 1.), (1.5, 1.7), (1.7, 2.14), (2.14, 2.3), (2.3, 2.5),
+                 (3., 4.6), (5., 5.16), (6., 6.64)]
+        words = [dict(word=w, start=start, end=end) for w, (start, end) in zip(text.split(), spans, strict=True)]
+        source = (self.source, app["QWEN_BACKEND"], "tiny")
+        self.assertTrue(app["store_asr"](*source, text, words))
+        vectors = [[.9, .1], [1, 0], [0, 1], [0, 0], [.8, .2]]
+        with patch("playdiffusion.speaker_embeddings.embed_sentences", return_value=vectors) as embed:
+            loaded = app["load_voice_transcript"](*source, "", True, True, 0)
+        plan = loaded[0]
+        self.assertEqual(embed.call_args.args[1], [(.2, 1.), (1.5, 2.5), (3., 4.6), (5., 5.16), (6., 6.64)])
+        self.assertEqual(plan["speakers"], ["Speaker 1", "Speaker 2"])
+        self.assertIn("2 speakers", plan["detection_note"])
+        self.assertIn("1 of 6", plan["detection_note"])
+        self.assertEqual(list(plan["labels"].values()),
+                         ["Speaker 1", "Speaker 1", "Speaker 1", "Speaker 2", "Uncertain", "Speaker 1"])
+        self.assertEqual([x[1] for x in plan["sentences"].values()][1:3], [(1.5, 2.14), (2.14, 2.5)])
+        self.assertEqual(app["use_cached_asr"](*source), (text, text, words))
+        ids = list(plan["sentences"])
+        edited, _ = voice_cast.move_lines(plan, [], [ids[2]], "Speaker 2")
+        self.assertEqual(edited["labels"][ids[1]], "Speaker 1")
+        self.assertEqual(edited["labels"][ids[2]], "Speaker 2")
 
     def test_assignment_table_escapes_text_and_target_changes_expire_previews(self):
         app = self.load_demo()

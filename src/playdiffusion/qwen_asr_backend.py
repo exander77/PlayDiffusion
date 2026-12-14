@@ -141,9 +141,11 @@ def _load_model():
     )
 
 
-def transcribe_qwen(audio_path):
+def transcribe_qwen(audio_path, progress=None):
     from whisper import load_audio
 
+    if progress is not None:
+        progress(.02, "Reading audio")
     audio = load_audio(str(audio_path), sr=_RATE)
     if not audio.any():
         return "", []
@@ -151,6 +153,8 @@ def transcribe_qwen(audio_path):
     import torch
     from qwen_asr.inference.utils import split_audio_into_chunks
 
+    if progress is not None:
+        progress(.06, "Finding speech intervals")
     try:
         intervals = _recovery_speech_intervals(audio)
     except Exception:
@@ -158,6 +162,8 @@ def transcribe_qwen(audio_path):
         intervals = None
 
     texts, words = [], []
+    if progress is not None:
+        progress(.12, "Loading Qwen3-ASR and the word aligner")
     model = _load_model()
     with torch.inference_mode():
         for start, end in intervals or [(0.0, len(audio) / _RATE)]:
@@ -167,6 +173,11 @@ def transcribe_qwen(audio_path):
             for chunk, local_offset in split_audio_into_chunks(audio[a:b], _RATE, max_chunk_sec=60):
                 begin = a + round(local_offset * _RATE)
                 duration = min(len(chunk), b - begin) / _RATE
+                if progress is not None:
+                    # Measure completed audio on the original timeline, including skipped silences.
+                    chunk_start = begin / _RATE
+                    progress(.20 + .75 * begin / len(audio),
+                             f"Qwen3-ASR · Transcribing and aligning {chunk_start:.1f}–{chunk_start + duration:.1f} s")
                 result, = model.transcribe(audio=(chunk, _RATE), language="English", return_time_stamps=True)
                 text, aligned = _aligned_words(result, begin / _RATE, duration, chunk=chunk,
                                               aligner=model.forced_aligner)

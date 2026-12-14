@@ -40,6 +40,18 @@ class TtsWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "manually"):
             tts.transcribe_reference(self.voice, whisper, "tiny", "en")
 
+    def test_reference_progress_distinguishes_cached_and_new_transcripts(self):
+        whisper = Mock()
+        whisper.transcribe.return_value = {"text": "Hi.", "segments": []}
+        for cached in (False, True):
+            events = []
+            tts.transcribe_reference(self.voice, whisper, "tiny", "en",
+                                     progress=lambda x, desc: events.append((x, desc)))
+            self.assertEqual(events, sorted(events))
+            self.assertEqual(any("Loading cached" in desc for _, desc in events), cached)
+            self.assertEqual(any("Loading Whisper" in desc for _, desc in events), not cached)
+        whisper.transcribe.assert_called_once()
+
     def test_reference_limits_are_checked_before_inference(self):
         with self.assertRaises(ValueError):
             tts.check_reference(None, "playdiffusion")
@@ -110,14 +122,37 @@ class TtsWorkflowTests(unittest.TestCase):
                 tts.synthesize_service("qwen-tts", "Hello", self.voice, "", "Czech")
             post.assert_not_called()
             for backend, service in tts.SERVICES.items():
-                with self.assertRaisesRegex(RuntimeError, f"--profile {backend}"):
-                    tts.synthesize_service(backend, "Hi", self.voice, "Voice sample.", service.languages[0])
+                startup = "WANGP_ROOT|PLAYDIFFUSION_WANGP_URL" if backend == "wangp" else f"--profile {backend}"
+                with self.assertRaisesRegex(RuntimeError, startup):
+                    tts.synthesize_service(backend, "Hi", self.voice, "Voice sample.", service.languages[0],
+                                           territory_confirmed=backend == "wangp")
 
         for response in (httpx.Response(422, json={"detail": "License missing"}),
                          httpx.Response(200, content=b"bad"), httpx.Response(200, content=wav(np.zeros(4))),
                          httpx.Response(200, content=wav([np.nan])), httpx.Response(200, content=wav(np.ones((4, 2))))):
             with patch("httpx.post", return_value=response), self.assertRaises(RuntimeError):
                 tts.synthesize_service("xtts", "Hi", self.voice, "", "Czech")
+
+    def test_wangp_requires_confirmation_before_contact_and_preserves_stereo(self):
+        import httpx
+
+        stereo = np.column_stack((self.tone, -self.tone))
+        with patch("httpx.post", return_value=httpx.Response(200, content=wav(stereo, 32000))) as post:
+            for value in (False, None, "true", 1):
+                with self.assertRaisesRegex(ValueError, "territory"):
+                    tts.synthesize_service("wangp", "Hi", self.voice, "", "Auto", territory_confirmed=value)
+            for extras in (dict(reference_c=self.voice), dict(duration=3), dict(seed=None)):
+                with self.assertRaises(ValueError):
+                    tts.synthesize_service("wangp", "Hi", self.voice, "", "Auto", territory_confirmed=True, **extras)
+            post.assert_not_called()
+            rate, audio = tts.synthesize_service("wangp", "Hi", self.voice, "", "Auto", duration=30, seed=3,
+                                                 reference_b=self.voice, reference_c=self.voice, territory_confirmed=True)
+            self.assertEqual(rate, 32000)
+            np.testing.assert_array_equal(audio, stereo)
+            args = post.call_args.kwargs
+            self.assertEqual(args["data"], {"text": "Hi", "duration": 30, "seed": 3, "territory_confirmed": "true"})
+            self.assertEqual(set(args["files"]), {"reference", "reference_b", "reference_c"})
+            self.assertFalse(args["trust_env"])
 
     @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ("gradio", "openai", "whisper_timestamped")),
                          "requires demo dependencies")
@@ -149,7 +184,7 @@ class TtsWorkflowTests(unittest.TestCase):
             transcribe.assert_not_called()
             f5.assert_not_called()
             submit("f5-tts", "  ")
-            transcribe.assert_called_once_with(self.voice, "f5-tts", "small", "cs")
+            transcribe.assert_called_once_with(self.voice, "f5-tts", "small", "cs", progress=None)
             f5.assert_called_once_with("Hi!", self.voice, "Detected.", steps=24, speed=1.25, duration=None)
             native.assert_not_called()
             submit("playdiffusion")
@@ -163,5 +198,5 @@ class TtsWorkflowTests(unittest.TestCase):
                 service.assert_called_with(backend, "Hi!", self.voice, "", "Cross-lingual")
                 transcribe.assert_not_called()
                 submit(backend, "   ")
-                transcribe.assert_called_once_with(self.voice, backend, "small", "cs")
+                transcribe.assert_called_once_with(self.voice, backend, "small", "cs", progress=None)
                 service.assert_called_with(backend, "Hi!", self.voice, "Detected.", "Auto")

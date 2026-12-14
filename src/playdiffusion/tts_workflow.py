@@ -45,6 +45,14 @@ SERVICES = {
                               "For closer voice matching, provide a transcript of the reference."),
     "cosyvoice-tts": SpeechService("CosyVoice 3 0.5B Base", 7872, COSYVOICE_MODES, _COSYVOICE_HINT),
     "cosyvoice-rl": SpeechService("CosyVoice 3 0.5B RL", 7873, COSYVOICE_MODES, _COSYVOICE_HINT),
+    "dramabox": SpeechService("DramaBox · LTX-2.3", 7874, ("English",),
+                             "English dialogue. A voice reference is optional. Use 3–30 seconds of clean speech. "
+                             "The model uses up to 10 seconds. Output includes the Perth watermark."),
+    "wangp": SpeechService("MiniMax H3 · WanGP", 7877, ("Auto",),
+                          "**Powered by MiniMax H3** through WanGP. On a "
+                          "[permitted deployment](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE), "
+                          "set `WANGP_ROOT` and start `tts_services/wangp/service.py` in the WanGP environment. "
+                          "The first confirmed generation downloads missing model files automatically."),
     "firered": SpeechService("FireRedTTS3 Base", 7864, FIRERED_LANGUAGES,
                              "Choose the output language. For best results, use a reference in the same language."),
     "chatterbox-tts": SpeechService("Chatterbox Turbo", 7865, ("English",),
@@ -71,6 +79,8 @@ def needs_transcript(backend, voice_only=False, cosy_mode="Auto"):
 
 
 def check_reference(reference, backend):
+    if backend in ("dramabox", "wangp") and not reference:
+        return
     if not reference:
         raise ValueError("Upload or record the reference voice first.")
     if backend not in LABELS:
@@ -78,24 +88,33 @@ def check_reference(reference, backend):
     if backend == "playdiffusion":
         return
     duration = sf.info(reference).duration
-    limit = 12 if backend == "f5-tts" else 30
-    if not 1 <= duration <= limit:
-        raise ValueError(f"Use 1–{limit} seconds of reference speech for {LABELS[backend]}.")
+    limit = {"f5-tts": 12, "wangp": 15}.get(backend, 30)
+    minimum = {"dramabox": 3, "wangp": 2}.get(backend, 1)
+    if not minimum <= duration <= limit:
+        raise ValueError(f"Use {minimum}–{limit} seconds of reference speech for {LABELS[backend]}.")
     if backend == "chatterbox-tts" and duration <= 5:
         raise ValueError("Chatterbox Turbo requires more than five seconds of reference speech.")
 
 
-def transcribe_reference(reference, whisper_client, model, language):
+def transcribe_reference(reference, whisper_client, model, language, *, progress=None):
     """Keep local ASR independent of the requested output language."""
     if model not in WHISPER_MODELS:
         raise ValueError("Choose a local Whisper model.")
+
+    def report(fraction, desc):
+        if progress is not None:
+            progress(.1 + .8 * fraction, desc=desc)
+
     code = None if language == "auto" else language
+    report(0, "Checking the transcript cache")
     cached = lookup_asr(reference, "Local Whisper", model, language=code, allow_text_only=True)
     if cached:
+        report(1, "Loading cached transcript")
         return cached[0]
-    text, words = transcribe_local(whisper_client, reference, model, language=code)
+    text, words = transcribe_local(whisper_client, reference, model, report, language=code)
     if not text.strip() or has_repetition_loop(text, words):
         raise ValueError("Could not transcribe the reference reliably. Enter the spoken words manually.")
+    report(1, "Saving transcript")
     store_asr(reference, "Local Whisper", model, text.strip(), words, language=code, allow_text_only=True)
     return text.strip()
 
@@ -105,11 +124,36 @@ def _service_url(backend):
     return os.getenv(variable, f"http://127.0.0.1:{SERVICES[backend].port}").rstrip("/")
 
 
-def synthesize_service(backend, text, reference, transcript, language):
+def mono_wav(reference):
+    samples, rate = sf.read(reference, dtype="float32", always_2d=True)
+    mono = samples.mean(axis=1)
+    if not np.isfinite(mono).all() or mono.std() < 1e-5:
+        raise ValueError("Choose a reference with audible speech.")
+    stream = io.BytesIO()
+    sf.write(stream, mono, rate, format="WAV", subtype="FLOAT")
+    return ("reference.wav", stream.getvalue(), "audio/wav")
+
+
+def drama_prompt(text, direction=""):
+    """Keep instructions outside the quotation marks that delimit spoken dialogue."""
+    text = text.strip().replace("“", '"').replace("”", '"')
+    if not text:
+        raise ValueError("Enter the words to speak.")
+    if text.count('"') % 2:
+        raise ValueError("Finish the quoted dialogue or enter plain text.")
+    if '"' not in text:
+        text = f'"{text}"'
+    return f"{(direction or '').strip()} {text}".strip()
+
+
+def synthesize_service(backend, text, reference, transcript, language, *, direction="", duration=0, seed=42,
+                       reference_b=None, reference_c=None, territory_confirmed=False):
     """Send only the chosen reference and synthesis inputs to the configured worker."""
     import httpx
 
     service = SERVICES[backend]
+    if backend == "wangp" and territory_confirmed is not True:
+        raise ValueError("Confirm the MiniMax H3 territory terms before downloading or generating.")
     if backend in COSYVOICE_BACKENDS:
         if language not in service.languages:
             raise ValueError(f"Choose a supported synthesis mode for {service.label}.")
@@ -122,38 +166,64 @@ def synthesize_service(backend, text, reference, transcript, language):
     elif language not in service.languages:
         raise ValueError(f"Choose an output language supported by {service.label}.")
     check_reference(reference, backend)
-    samples, rate = sf.read(reference, dtype="float32", always_2d=True)
-    mono = samples.mean(axis=1)
-    if not np.isfinite(mono).all() or mono.std() < 1e-5:
-        raise ValueError("Choose a reference with audible speech.")
-    stream = io.BytesIO()
-    sf.write(stream, mono, rate, format="WAV", subtype="FLOAT")
+    if backend in ("dramabox", "wangp") and (seed is None or not 0 <= seed <= 2147483647 or int(seed) != seed):
+        raise ValueError("Use a whole seed from 0 to 2147483647.")
+    if backend == "dramabox":
+        if duration is None or (duration != 0 and not 1 <= duration <= 45):
+            raise ValueError("Choose automatic timing (0) or 1–45 seconds for DramaBox.")
+        data = {"text": drama_prompt(text, direction), "duration": duration, "seed": int(seed)}
+    elif backend == "wangp":
+        if not text.strip():
+            raise ValueError("Enter a WanGP prompt or speaker script.")
+        if duration is None or (duration != 0 and not 4 <= duration <= 300) or int(duration) != duration:
+            raise ValueError("Use a whole duration limit of 4–300 seconds.")
+        if (reference_c and not reference_b) or (reference_b and not reference):
+            raise ValueError("Provide the WanGP voice references in order, starting with speaker 1.")
+        data = {"text": text.strip(), "duration": int(duration), "seed": int(seed), "territory_confirmed": "true"}
+    else:
+        data = {"text": text, "language": language, "reference_text": transcript}
+    files = {"reference": mono_wav(reference)} if reference else {}
+    if backend == "wangp":
+        for key, path in (("reference_b", reference_b), ("reference_c", reference_c)):
+            if path:
+                check_reference(path, backend)
+                files[key] = mono_wav(path)
     try:
         result = httpx.post(
             _service_url(backend) + "/synthesize",
-            data={"text": text, "language": language, "reference_text": transcript},
-            files={"reference": ("reference.wav", stream.getvalue(), "audio/wav")},
-            timeout=httpx.Timeout(1800, connect=5), trust_env=False,
+            data=data, files=files, timeout=httpx.Timeout(7200 if backend == "wangp" else 1800, connect=5),
+            trust_env=False,
         )
     except httpx.ConnectError as error:
+        if backend == "wangp":
+            raise RuntimeError("Start tts_services/wangp/service.py in your WanGP environment "
+                               "and check PLAYDIFFUSION_WANGP_URL. No download was started.") from error
         raise RuntimeError(f"Cannot connect to {service.label}. Start it with "
                            f"'docker compose --profile {backend} up -d --build'.") from error
     except httpx.RequestError as error:
         raise RuntimeError(f"{service.label} did not complete the request. Check the {backend} logs.") from error
+    return read_speech(result, service.label, backend)
+
+
+def read_speech(result, label, backend):
+    """Decode and validate the waveform returned by a local speech worker."""
     if not result.is_success:
         try:
             detail = result.json().get("detail")
         except (ValueError, AttributeError):
             detail = None
         message = detail[:400] if isinstance(detail, str) else f"Check the {backend} logs."
-        raise RuntimeError(f"{service.label} returned HTTP {result.status_code}. {message}")
+        raise RuntimeError(f"{label} returned HTTP {result.status_code}. {message}")
     try:
         with sf.SoundFile(io.BytesIO(result.content)) as output:
-            if output.format not in {"WAV", "WAVEX"} or output.channels != 1 or not 8000 <= output.samplerate <= 192000:
-                raise RuntimeError(f"{service.label} returned an unexpected audio format.")
+            expected = 2 if backend == "wangp" else 1
+            if (output.format not in {"WAV", "WAVEX"} or output.channels != expected
+                    or not 8000 <= output.samplerate <= 192000
+                    or (backend == "wangp" and output.samplerate != 32000)):
+                raise RuntimeError(f"{label} returned an unexpected audio format.")
             samples = output.read(dtype="float32")
             if not samples.size or not np.isfinite(samples).all() or not samples.any():
-                raise RuntimeError(f"{service.label} returned invalid or silent speech.")
+                raise RuntimeError(f"{label} returned invalid or silent speech.")
             return output.samplerate, samples / max(1.0, np.abs(samples).max())
     except sf.LibsndfileError as error:
-        raise RuntimeError(f"{service.label} returned an unreadable WAV.") from error
+        raise RuntimeError(f"{label} returned an unreadable WAV.") from error

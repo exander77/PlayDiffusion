@@ -1,0 +1,19 @@
+diff --git a/fireredtts3/llm/fireredtts3_instruct.py b/fireredtts3/llm/fireredtts3_instruct.py
+--- a/fireredtts3/llm/fireredtts3_instruct.py
++++ b/fireredtts3/llm/fireredtts3_instruct.py
+@@ -186,3 +186,4 @@
+     # Core LLM-DiT AR Loop
+     @torch.no_grad()
++    @torch.autocast(device_type="cpu", dtype=torch.bfloat16)
+     def generate(
+@@ -318,3 +319,3 @@
+     def __init__(self, pretrained_model_dir: str):
+-        self.device = torch.device('cuda')
++        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+         # RedAE
+@@ -327,3 +328,4 @@
+         assert os.path.exists(tts_model_dir), f'{tts_model_dir} not found'
+-        self.tts_core = FireRedTTS3InstructCore.from_pretrained(tts_model_dir)
++        dtype = torch.bfloat16 if self.device.type == 'cpu' else torch.float32
++        self.tts_core = FireRedTTS3InstructCore.from_pretrained(tts_model_dir, dtype=dtype)
+         self.tts_core.to(self.device)

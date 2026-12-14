@@ -806,7 +806,7 @@ class PlayDiffusion():
             raise ValueError("Keep video sync requires local editing. Enable 'Edit only near changed words'.")
         if input.reference_context != "both" and not input.local_edit:
             raise ValueError("One-sided speaker context requires local editing. Enable 'Edit only near changed words'.")
-        if input.inpaint_backend == "f5-tts":
+        if input.inpaint_backend != "playdiffusion":
             from playdiffusion.local_inpaint import inpaint_local
 
             return inpaint_local(None, input, device=self.device, **options)
